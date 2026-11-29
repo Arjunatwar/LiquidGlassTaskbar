@@ -287,6 +287,12 @@ pub struct SystemStatus {
     pub volume_pct: u32,
     pub muted: bool,
     pub online: bool,
+    pub brightness_pct: Option<u32>,
+    pub wifi_on: bool,
+    pub wifi_ssid: String,
+    pub wifi_signal: u32,
+    pub bt_on: bool,
+    pub bt_connected_name: String,
 }
 
 impl SystemStatus {
@@ -318,6 +324,15 @@ impl SystemStatus {
 
             let (volume_pct, muted) = read_master_volume();
             let online = is_internet_connected();
+            let brightness_pct = crate::system_hw::read_display_brightness();
+            let winfo = crate::system_hw::query_wifi_details(false);
+            let binfo = crate::system_hw::query_bluetooth_status();
+            let bt_connected_name = binfo
+                .devices
+                .iter()
+                .find(|d| d.connected)
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
 
             Self {
                 time_str,
@@ -327,6 +342,12 @@ impl SystemStatus {
                 volume_pct,
                 muted,
                 online,
+                brightness_pct,
+                wifi_on: winfo.radio_on,
+                wifi_ssid: winfo.connected_ssid,
+                wifi_signal: winfo.signal_pct,
+                bt_on: binfo.present && binfo.radio_on,
+                bt_connected_name,
             }
         }
     }

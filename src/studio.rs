@@ -22,6 +22,7 @@ pub enum StudioAction {
     SetMaterial(GlassMaterial),
     SetDockSize(DockSize),
     SetMagnification(u8), // 0=Off, 1=Subtle, 2=Mac Pro
+    ToggleAvoidOverlap,
     ToggleFullscreenAutoHide,
     ToggleStatusPill,
     ToggleNativeCenter,
@@ -1006,6 +1007,12 @@ impl StudioWindow {
         let rw = col_w - 32.0 * s;
         let toggles = [
             (
+                "Reserve Screen Space",
+                "Keeps open windows above floating dock",
+                cfg.avoid_window_overlap,
+                StudioAction::ToggleAvoidOverlap,
+            ),
+            (
                 "Auto-Hide on Fullscreen",
                 "Hides dock for 0% GPU in games/video",
                 cfg.auto_hide_fullscreen,
@@ -1018,7 +1025,7 @@ impl StudioWindow {
                 StudioAction::ToggleStatusPill,
             ),
             (
-                "Center Native Taskbar Icons",
+                "Center Native Taskbar",
                 "Applies when using Native Glass mode",
                 cfg.native_center_icons,
                 StudioAction::ToggleNativeCenter,
@@ -1032,12 +1039,12 @@ impl StudioWindow {
         ];
 
         for (i, (title, sub, on, action)) in toggles.iter().enumerate() {
-            let ty = panel_y + 14.0 * s + i as f32 * 49.0 * s;
+            let ty = panel_y + 10.0 * s + i as f32 * 40.5 * s;
             let row_rect = RectF {
                 X: rx,
                 Y: ty,
                 Width: rw,
-                Height: 42.0 * s,
+                Height: 38.0 * s,
             };
             let idx = self.zones.len();
             self.zones.push(HitZone {
@@ -1050,14 +1057,14 @@ impl StudioWindow {
                     rx - 6.0 * s,
                     ty,
                     rw + 12.0 * s,
-                    42.0 * s,
+                    38.0 * s,
                     10.0 * s,
                     argb(28, 255, 255, 255),
                 );
             }
             let tfont = GpFontGuard::new(
                 "Segoe UI Variable Text",
-                12.5 * s,
+                12.0 * s,
                 true,
                 STRING_ALIGNMENT_NEAR,
                 STRING_ALIGNMENT_CENTER,
@@ -1069,15 +1076,15 @@ impl StudioWindow {
                 &tfont,
                 RectF {
                     X: rx,
-                    Y: ty + 2.0 * s,
+                    Y: ty + 1.0 * s,
                     Width: rw - 54.0 * s,
-                    Height: 20.0 * s,
+                    Height: 19.0 * s,
                 },
                 argb(245, 255, 255, 255),
             );
             let sfont = GpFontGuard::new(
                 "Segoe UI Variable Text",
-                10.2 * s,
+                9.8 * s,
                 false,
                 STRING_ALIGNMENT_NEAR,
                 STRING_ALIGNMENT_CENTER,
@@ -1089,18 +1096,18 @@ impl StudioWindow {
                 &sfont,
                 RectF {
                     X: rx,
-                    Y: ty + 21.0 * s,
+                    Y: ty + 19.0 * s,
                     Width: rw - 54.0 * s,
-                    Height: 17.0 * s,
+                    Height: 16.0 * s,
                 },
                 argb(168, 198, 214, 240),
             );
 
             // Switch pill
-            let sw = 42.0 * s;
-            let sh = 22.0 * s;
+            let sw = 40.0 * s;
+            let sh = 21.0 * s;
             let sx = rx + rw - sw;
-            let sy = ty + 10.0 * s;
+            let sy = ty + 8.5 * s;
             fill_round_rect(
                 gfx,
                 sx,
@@ -1124,7 +1131,7 @@ impl StudioWindow {
                 argb(120, 255, 255, 255),
                 1.0 * s,
             );
-            let knob_sz = 16.0 * s;
+            let knob_sz = 15.0 * s;
             let kx = if *on {
                 sx + sw - knob_sz - 3.0 * s
             } else {

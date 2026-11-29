@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub type HWND = *mut c_void;
 pub type HDC = *mut c_void;
@@ -521,9 +521,16 @@ pub const KEY_WRITE: u32 = 0x20006;
 pub const REG_DWORD: u32 = 4;
 pub const REG_SZ: u32 = 1;
 
+pub const COINIT_MULTITHREADED: u32 = 0x0;
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
 pub const CLSCTX_ALL: u32 = 23;
 pub const STGM_READ: u32 = 0;
+
+pub const SPI_SETWORKAREA: u32 = 47;
+pub const SPI_GETWORKAREA: u32 = 48;
+pub const SPIF_SENDCHANGE: u32 = 2;
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
@@ -811,6 +818,12 @@ extern "system" {
     pub fn MessageBeep(uType: u32) -> BOOL;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn LockWorkStation() -> BOOL;
+    pub fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut c_void,
+        fWinIni: u32,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -882,6 +895,22 @@ extern "system" {
     pub fn SHAppBarMessage(dwMessage: u32, pData: *mut APPBARDATA) -> usize;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VARIANT_RAW {
+    pub vt: u16,
+    pub wReserved1: u16,
+    pub wReserved2: u16,
+    pub wReserved3: u16,
+    pub data: [usize; 2],
+}
+
+impl Default for VARIANT_RAW {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[link(name = "ole32")]
 extern "system" {
     pub fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> HRESULT;
@@ -893,8 +922,26 @@ extern "system" {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> HRESULT;
+    pub fn CoSetProxyBlanket(
+        pProxy: *mut c_void,
+        dwAuthnSvc: u32,
+        dwAuthzSvc: u32,
+        pServerPrincName: *const u16,
+        dwAuthnLevel: u32,
+        dwImpLevel: u32,
+        pAuthInfo: *const c_void,
+        dwCapabilities: u32,
+    ) -> HRESULT;
     pub fn CoTaskMemFree(pv: *mut c_void);
     pub fn PropVariantClear(pvar: *mut PROPVARIANT) -> HRESULT;
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    pub fn SysAllocString(psz: *const u16) -> *mut u16;
+    pub fn SysFreeString(bstrString: *mut u16);
+    pub fn VariantInit(pvarg: *mut VARIANT_RAW);
+    pub fn VariantClear(pvarg: *mut VARIANT_RAW) -> HRESULT;
 }
 
 #[link(name = "advapi32")]
@@ -950,7 +997,7 @@ pub unsafe fn from_wide_ptr(ptr: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
-unsafe fn load_proc(dll: &str, func: &str) -> Option<*mut c_void> {
+pub(crate) unsafe fn load_proc(dll: &str, func: &str) -> Option<*mut c_void> {
     let wdll = to_wide(dll);
     let hmod = LoadLibraryW(wdll.as_ptr());
     if hmod.is_null() {
@@ -1065,6 +1112,29 @@ pub fn dwm_is_cloaked(hwnd: HWND) -> bool {
             return hr == 0 && cloaked != 0;
         }
         false
+    }
+}
+
+pub fn dwm_extended_frame_bounds(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if let Some(f) = dyn_api().get_window_attr {
+            let mut r = RECT::default();
+            let hr = f(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut r as *mut RECT as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            );
+            if hr == 0 && r.right > r.left && r.bottom > r.top {
+                return Some(r);
+            }
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r) != 0 && r.right > r.left && r.bottom > r.top {
+            Some(r)
+        } else {
+            None
+        }
     }
 }
 
@@ -1686,6 +1756,78 @@ pub fn send_two_keys(mod_vk: u16, key_vk: u16) {
 // Native Windows Taskbar Control & Safety Restoration
 static TASKBAR_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
 static TASKBAR_RESTYLED_BY_US: AtomicBool = AtomicBool::new(false);
+static WORK_AREA_MODIFIED_BY_US: AtomicBool = AtomicBool::new(false);
+static ORIGINAL_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
+
+fn orig_work_lock() -> &'static Mutex<Option<RECT>> {
+    ORIGINAL_WORK_AREA.get_or_init(|| Mutex::new(None))
+}
+
+pub fn capture_work_area_rect() -> Option<[i32; 4]> {
+    unsafe {
+        let mut r = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as *mut c_void, 0) != 0
+            && r.right > r.left
+            && r.bottom > r.top
+        {
+            Some([r.left, r.top, r.right, r.bottom])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn seed_original_work_area(wa: [i32; 4]) {
+    if wa[2] > wa[0] && wa[3] > wa[1] {
+        if let Ok(mut g) = orig_work_lock().lock() {
+            if g.is_none() {
+                *g = Some(RECT {
+                    left: wa[0],
+                    top: wa[1],
+                    right: wa[2],
+                    bottom: wa[3],
+                });
+            }
+        }
+    }
+}
+
+pub fn get_original_work_area_rect() -> Option<RECT> {
+    if let Ok(mut g) = orig_work_lock().lock() {
+        if g.is_none() {
+            if let Some(wa) = capture_work_area_rect() {
+                *g = Some(RECT {
+                    left: wa[0],
+                    top: wa[1],
+                    right: wa[2],
+                    bottom: wa[3],
+                });
+            }
+        }
+        return *g;
+    }
+    None
+}
+
+pub fn mark_work_area_modified(modified: bool) {
+    WORK_AREA_MODIFIED_BY_US.store(modified, Ordering::SeqCst);
+}
+
+pub fn restore_work_area_if_modified() {
+    if !WORK_AREA_MODIFIED_BY_US.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(mut orig) = get_original_work_area_rect() {
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                &mut orig as *mut RECT as *mut c_void,
+                SPIF_SENDCHANGE,
+            );
+        }
+    }
+}
 
 unsafe extern "system" fn collect_secondary_taskbars(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut cls = [0u16; 64];
@@ -1717,6 +1859,9 @@ pub fn find_all_native_taskbars() -> Vec<HWND> {
 }
 
 pub fn set_native_taskbar_hidden(hide: bool) {
+    if hide {
+        let _ = get_original_work_area_rect();
+    }
     let bars = find_all_native_taskbars();
     unsafe {
         if hide {
@@ -1754,6 +1899,7 @@ pub fn enforce_native_taskbar_hidden_if_needed() {
 pub fn apply_native_taskbar_glass(abgr_color: u32, acrylic: bool, center_icons: bool) {
     TASKBAR_RESTYLED_BY_US.store(true, Ordering::SeqCst);
     set_native_taskbar_hidden(false);
+    restore_work_area_if_modified();
     let bars = find_all_native_taskbars();
     let state = if acrylic {
         ACCENT_ENABLE_ACRYLICBLURBEHIND
@@ -1773,6 +1919,7 @@ pub fn apply_native_taskbar_glass(abgr_color: u32, acrylic: bool, center_icons: 
 
 pub fn restore_stock_taskbar() {
     set_native_taskbar_hidden(false);
+    restore_work_area_if_modified();
     if TASKBAR_RESTYLED_BY_US.swap(false, Ordering::SeqCst) {
         for hwnd in find_all_native_taskbars() {
             set_window_composition_accent(hwnd, ACCENT_DISABLED, 0, 0);
@@ -1780,8 +1927,33 @@ pub fn restore_stock_taskbar() {
     }
 }
 
-pub fn rollback_windows_settings(original_taskbar_al: Option<u32>, restore_autostart: bool) {
+pub fn rollback_windows_settings(
+    original_taskbar_al: Option<u32>,
+    restore_autostart: bool,
+    original_work_area: Option<[i32; 4]>,
+) {
     set_native_taskbar_hidden(false);
+    if let Some(wa) = original_work_area {
+        if wa[2] > wa[0] && wa[3] > wa[1] {
+            WORK_AREA_MODIFIED_BY_US.store(false, Ordering::SeqCst);
+            let mut r = RECT {
+                left: wa[0],
+                top: wa[1],
+                right: wa[2],
+                bottom: wa[3],
+            };
+            unsafe {
+                SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    &mut r as *mut RECT as *mut c_void,
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    } else {
+        restore_work_area_if_modified();
+    }
     TASKBAR_RESTYLED_BY_US.store(false, Ordering::SeqCst);
     for hwnd in find_all_native_taskbars() {
         set_window_composition_accent(hwnd, ACCENT_DISABLED, 0, 0);

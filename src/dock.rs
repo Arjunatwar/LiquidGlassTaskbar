@@ -280,6 +280,7 @@ impl DockController {
             self.anim_running = false;
         }
         self.visible = false;
+        crate::system_hw::release_reserved_work_area();
         unsafe {
             ShowWindow(self.surface_hwnd, SW_HIDE);
             ShowWindow(self.backdrop_hwnd, SW_HIDE);
@@ -297,6 +298,20 @@ impl DockController {
         }
     }
 
+    fn sync_work_area(&self, cfg: &AppConfig, force_fit_all: bool) {
+        if cfg.avoid_window_overlap && !self.hidden_for_fullscreen {
+            let safe_bottom = self.dock_pill_top_screen_y() - (6.0 * self.scale).round() as i32;
+            crate::system_hw::reserve_work_area_and_fit_windows(
+                self.mon_rect,
+                safe_bottom,
+                force_fit_all,
+                &[self.surface_hwnd, self.backdrop_hwnd],
+            );
+        } else {
+            crate::system_hw::release_reserved_work_area();
+        }
+    }
+
     pub fn check_fullscreen_state(&mut self, cfg: &AppConfig) {
         if !cfg.style.is_custom_dock() {
             return;
@@ -306,6 +321,7 @@ impl DockController {
                 self.hidden_for_fullscreen = false;
                 self.show_windows();
                 self.render(cfg);
+                self.sync_work_area(cfg, true);
             }
             return;
         }
@@ -321,6 +337,7 @@ impl DockController {
                 self.enter_anim = 0.0;
                 self.show_windows();
                 self.render(cfg);
+                self.sync_work_area(cfg, true);
                 self.ensure_anim_timer();
             }
         }
@@ -354,6 +371,7 @@ impl DockController {
         self.hidden_for_fullscreen = false;
         self.show_windows();
         self.render(cfg);
+        self.sync_work_area(cfg, force_layout);
     }
 
     fn show_windows(&mut self) {

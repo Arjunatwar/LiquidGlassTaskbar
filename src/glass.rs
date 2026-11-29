@@ -1287,3 +1287,82 @@ pub unsafe fn draw_glyph_sparkles(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32
         (gdip().draw_line)(gfx, pen, cx + r * 0.65, cy - r * 0.65, cx - r * 0.65, cy + r * 0.65);
     }
 }
+
+pub unsafe fn draw_glyph_brightness(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let r_in = 5.4 * s;
+        let r_out = 7.8 * s;
+        for i in 0..8 {
+            let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (si, co) = ang.sin_cos();
+            (gdip().draw_line)(
+                gfx,
+                pen,
+                cx + co * r_in,
+                cy + si * r_in,
+                cx + co * r_out,
+                cy + si * r_out,
+            );
+        }
+    }
+    let cr = 3.6 * s;
+    fill_round_rect(gfx, cx - cr, cy - cr, cr * 2.0, cr * 2.0, cr, col);
+}
+
+pub unsafe fn draw_glyph_back(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.8 * s).max(1.3), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        (gdip().draw_line)(gfx, pen, cx + 2.4 * s, cy - 4.8 * s, cx - 2.6 * s, cy);
+        (gdip().draw_line)(gfx, pen, cx - 2.6 * s, cy, cx + 2.4 * s, cy + 4.8 * s);
+    }
+}
+
+pub unsafe fn draw_glyph_chevron(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        (gdip().draw_line)(gfx, pen, cx - 2.0 * s, cy - 3.8 * s, cx + 2.2 * s, cy);
+        (gdip().draw_line)(gfx, pen, cx + 2.2 * s, cy, cx - 2.0 * s, cy + 3.8 * s);
+    }
+}
+
+pub unsafe fn draw_glyph_audio_device(
+    gfx: *mut GpGraphics,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    is_audio: bool,
+    col: u32,
+) {
+    if is_audio {
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        if (gdip().create_pen1)(col, (1.6 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0
+            && !pen.is_null()
+        {
+            let _p = GpPenGuard(pen);
+            let r = 5.5 * s;
+            if let Some(arc) = create_arc_path(cx - r, cy - r, r * 2.0, r * 2.0, 180.0, 180.0) {
+                (gdip().draw_path)(gfx, pen, arc.0);
+            }
+        }
+        fill_round_rect(gfx, cx - 6.6 * s, cy - 0.5 * s, 2.8 * s, 6.2 * s, 1.3 * s, col);
+        fill_round_rect(gfx, cx + 3.8 * s, cy - 0.5 * s, 2.8 * s, 6.2 * s, 1.3 * s, col);
+    } else {
+        let w = 8.4 * s;
+        let h = 12.6 * s;
+        draw_round_rect(
+            gfx,
+            cx - w * 0.5,
+            cy - h * 0.5,
+            w,
+            h,
+            2.2 * s,
+            col,
+            (1.45 * s).max(1.1),
+        );
+        fill_round_rect(gfx, cx - 2.0 * s, cy + h * 0.25, 4.0 * s, 1.4 * s, 0.7 * s, col);
+    }
+}

@@ -7,6 +7,7 @@ mod dock;
 mod drawer;
 mod glass;
 mod studio;
+mod system_hw;
 mod win32;
 
 use apps::{
@@ -14,7 +15,7 @@ use apps::{
     IconCache, InstalledApp, SystemStatus,
 };
 use config::{AppConfig, GlassMaterial, SystemSnapshot, TaskbarStyle};
-use control_panel::{ControlAction, ControlPanel, CP_FWD_BASE};
+use control_panel::{ControlAction, ControlPage, ControlPanel, CP_FWD_BASE};
 use dock::{
     DockController, DOCK_FWD_BASE, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK, WM_APP_OPEN_STUDIO,
     WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER, WM_APP_UNDO_CHANGE,
@@ -25,6 +26,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use studio::{
     StudioAction, StudioWindow, WM_APP_SHOW_STUDIO_IPC, WM_APP_STUDIO_CLICK, WM_APP_TRAY,
 };
+use system_hw::WM_APP_HW_REFRESH;
 use win32::*;
 
 const TIMER_DEBOUNCE_REFRESH: usize = 10;
@@ -77,7 +79,7 @@ unsafe extern "system" fn win_event_proc(
     }
     let ctrl = CTRL_HWND_RAW.load(Ordering::Relaxed) as HWND;
     if !ctrl.is_null() {
-        PostMessageW(ctrl, WM_APP_WINEVENT_DIRTY, event as usize, 0);
+        PostMessageW(ctrl, WM_APP_WINEVENT_DIRTY, event as usize, hwnd as isize);
     }
 }
 
@@ -144,9 +146,12 @@ fn run_self_test() -> i32 {
     let snap = SystemSnapshot {
         original_taskbar_al: Some(1),
         original_autostart: false,
+        original_work_area: Some([0, 0, 1920, 1020]),
     };
     let snap_rt: Result<SystemSnapshot, _> =
         serde_json::from_str(&serde_json::to_string(&snap).unwrap_or_default());
+    let winfo = system_hw::query_wifi_status();
+    let binfo = system_hw::query_bluetooth_status();
 
     println!("Monitor: {:?}, Work: {:?}", (mon.right - mon.left, mon.bottom - mon.top), (work.right - work.left, work.bottom - work.top));
     println!("Installed apps discovered: {}", installed.len());
@@ -154,8 +159,25 @@ fn run_self_test() -> i32 {
     println!("Live top-level windows: {}", live.len());
     println!("Dock entries built: {}", entries.len());
     println!(
-        "System status: time={}, date={}, bat={:?}, vol={}%, online={}",
-        status.time_str, status.date_str, status.battery_pct, status.volume_pct, status.online
+        "System status: time={}, date={}, bat={:?}, vol={}%, bri={:?}, wifi={}({}%), bt={:?}, online={}",
+        status.time_str,
+        status.date_str,
+        status.battery_pct,
+        status.volume_pct,
+        status.brightness_pct,
+        status.wifi_ssid,
+        status.wifi_signal,
+        status.bt_connected_name,
+        status.online
+    );
+    println!(
+        "HW details: wifi_present={} radio_on={} nets={}, bt_present={} radio_on={} devs={}",
+        winfo.present,
+        winfo.radio_on,
+        winfo.networks.len(),
+        binfo.present,
+        binfo.radio_on,
+        binfo.devices.len()
     );
     println!(
         "Render timings: first={}ms, cached_fastpath={}ms, config_roundtrip={}",
@@ -164,6 +186,7 @@ fn run_self_test() -> i32 {
         parsed.is_ok()
     );
 
+    system_hw::shutdown_hardware_com();
     unsafe { CoUninitialize() };
     if installed.is_empty() || entries.is_empty() || parsed.is_err() || snap_rt.is_err() {
         1
@@ -194,6 +217,8 @@ fn run_preview_export(out_dir: &str) -> i32 {
     cfg.style = TaskbarStyle::Mac;
     dock.render_preview_bmp(&cfg, &mut icons, Some(3), &format!("{}\\preview_mac.bmp", out_dir));
     cp.render_preview_bmp(&cfg, &format!("{}\\preview_cp_mac.bmp", out_dir));
+    cp.render_preview_bmp_page(&cfg, ControlPage::Wifi, &format!("{}\\preview_cp_wifi.bmp", out_dir));
+    cp.render_preview_bmp_page(&cfg, ControlPage::Bluetooth, &format!("{}\\preview_cp_bt.bmp", out_dir));
 
     cfg.style = TaskbarStyle::Android;
     dock.render_preview_bmp(
@@ -216,6 +241,7 @@ fn run_preview_export(out_dir: &str) -> i32 {
     drawer.render_preview_bmp(&cfg, &mut icons, &format!("{}\\preview_drawer.bmp", out_dir));
     studio.render_preview_bmp(&cfg, &format!("{}\\preview_studio.bmp", out_dir));
 
+    system_hw::shutdown_hardware_com();
     unsafe { CoUninitialize() };
     println!("Previews written to {}", out_dir);
     0
@@ -408,6 +434,7 @@ fn main() {
         if !hmutex.is_null() {
             CloseHandle(hmutex);
         }
+        system_hw::shutdown_hardware_com();
         CoUninitialize();
     }
 }
@@ -426,10 +453,33 @@ unsafe extern "system" fn ctrl_wnd_proc(
 
     match msg {
         WM_APP_WINEVENT_DIRTY => {
+            if st.cfg.style.is_custom_dock() && st.cfg.avoid_window_overlap && lparam != 0 {
+                let ev = wparam as u32;
+                if ev == EVENT_OBJECT_SHOW
+                    || ev == EVENT_SYSTEM_MINIMIZEEND
+                    || ev == EVENT_SYSTEM_FOREGROUND
+                {
+                    let own = [
+                        st.dock.surface_hwnd,
+                        st.dock.backdrop_hwnd,
+                        st.drawer.surface_hwnd,
+                        st.drawer.backdrop_hwnd,
+                        st.control_panel.surface_hwnd,
+                        st.control_panel.backdrop_hwnd,
+                        st.studio.hwnd,
+                    ];
+                    system_hw::fit_newly_shown_window(lparam as HWND, &own);
+                }
+            }
             if !st.pending_refresh {
                 st.pending_refresh = true;
                 SetTimer(hwnd, TIMER_DEBOUNCE_REFRESH, 65, std::ptr::null());
             }
+            0
+        }
+        WM_APP_HW_REFRESH => {
+            st.control_panel.reload_hardware_and_redraw(&st.cfg);
+            st.dock.refresh_status_if_changed(&st.cfg);
             0
         }
         WM_TIMER => {
@@ -562,6 +612,14 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock.render(&st.cfg);
                     }
+                    StudioAction::ToggleAvoidOverlap => {
+                        push_history(st);
+                        st.cfg.avoid_window_overlap = !st.cfg.avoid_window_overlap;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock
+                            .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                    }
                     StudioAction::ToggleFullscreenAutoHide => {
                         push_history(st);
                         st.cfg.auto_hide_fullscreen = !st.cfg.auto_hide_fullscreen;
@@ -678,7 +736,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 _ => {}
             }
             if let Some(act) = action_to_run {
-                handle_control_action(st, act);
+                handle_control_action(st, act, hwnd);
             }
             0
         }
@@ -729,13 +787,76 @@ fn undo_last_change(st: &mut AppState) {
     }
 }
 
-fn handle_control_action(st: &mut AppState, act: ControlAction) {
+fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWND) {
     match act {
-        ControlAction::OpenWifi => {
+        ControlAction::ShowPage(page) => {
+            st.control_panel.set_page(page, &st.cfg);
+        }
+        ControlAction::ToggleWifiRadio => {
+            let next = !st.control_panel.wifi_is_on();
+            system_hw::set_wifi_radio(next);
+            st.control_panel.reload_hardware_and_redraw(&st.cfg);
+            st.dock.refresh_status_if_changed(&st.cfg);
+        }
+        ControlAction::ScanWifi => {
+            system_hw::trigger_wifi_scan();
+            st.control_panel.reload_hardware_and_redraw(&st.cfg);
+        }
+        ControlAction::ClickWifiNetwork(idx) => {
+            if let Some(net) = st.control_panel.wifi_network(idx).cloned() {
+                if net.connected {
+                    system_hw::connect_or_disconnect_wifi("", true);
+                    st.control_panel.reload_hardware_and_redraw(&st.cfg);
+                    st.dock.refresh_status_if_changed(&st.cfg);
+                } else if net.saved && !net.profile_name.is_empty() {
+                    system_hw::connect_or_disconnect_wifi(&net.profile_name, false);
+                    st.control_panel.reload_hardware_and_redraw(&st.cfg);
+                    st.dock.refresh_status_if_changed(&st.cfg);
+                } else {
+                    st.control_panel.hide();
+                    open_uri("ms-availablenetworks:");
+                }
+            }
+        }
+        ControlAction::OpenWifiFlyout => {
+            st.control_panel.hide();
+            open_uri("ms-availablenetworks:");
+        }
+        ControlAction::OpenWifiSettings => {
             st.control_panel.hide();
             open_uri("ms-settings:network-wifi");
         }
-        ControlAction::OpenBluetooth => {
+        ControlAction::ToggleBtPower => {
+            let next = !st.control_panel.bt_is_on();
+            st.control_panel.set_bt_busy(true, &st.cfg);
+            system_hw::set_bt_radio_power_async(next, notify_hwnd);
+        }
+        ControlAction::ToggleBtDiscovery => {
+            let next = !st.control_panel.bt_is_discoverable();
+            system_hw::set_bluetooth_discoverable(next);
+            st.control_panel.reload_hardware_and_redraw(&st.cfg);
+        }
+        ControlAction::ClickBtDevice(idx) => {
+            if let Some(dev) = st.control_panel.bt_device(idx).cloned() {
+                if dev.is_audio() {
+                    system_hw::toggle_bt_device_audio(dev.address, !dev.connected);
+                    st.control_panel.reload_hardware_and_redraw(&st.cfg);
+                    st.dock.refresh_status_if_changed(&st.cfg);
+                } else {
+                    st.control_panel.hide();
+                    open_uri("ms-settings:bluetooth");
+                }
+            }
+        }
+        ControlAction::OpenBtPair => {
+            st.control_panel.hide();
+            open_uri("ms-settings-connectabledevices:devicediscovery");
+        }
+        ControlAction::OpenSoundOutput => {
+            st.control_panel.hide();
+            open_uri("ms-settings:sound");
+        }
+        ControlAction::OpenBluetoothSettings => {
             st.control_panel.hide();
             open_uri("ms-settings:bluetooth");
         }
@@ -810,6 +931,11 @@ fn handle_control_action(st: &mut AppState, act: ControlAction) {
             set_master_volume(v);
             st.control_panel.redraw(&st.cfg);
             st.dock.refresh_status_if_changed(&st.cfg);
+        }
+        ControlAction::SetBrightness(f) => {
+            let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
+            system_hw::set_display_brightness(pct);
+            st.control_panel.redraw(&st.cfg);
         }
         ControlAction::SetMagnification(m) => {
             st.cfg.magnification = m.clamp(0.0, 0.40);

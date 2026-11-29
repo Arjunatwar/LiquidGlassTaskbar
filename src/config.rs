@@ -165,6 +165,10 @@ pub struct PinnedApp {
     pub is_aumid: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub style: TaskbarStyle,
@@ -175,6 +179,8 @@ pub struct AppConfig {
     pub auto_hide_always: bool,
     pub show_status_pill: bool,
     pub native_center_icons: bool,
+    #[serde(default = "default_true")]
+    pub avoid_window_overlap: bool,
     pub pinned_apps: Vec<PinnedApp>,
 }
 
@@ -189,6 +195,7 @@ impl Default for AppConfig {
             auto_hide_always: false,
             show_status_pill: true,
             native_center_icons: true,
+            avoid_window_overlap: true,
             pinned_apps: Vec::new(),
         }
     }
@@ -227,6 +234,8 @@ impl AppConfig {
 pub struct SystemSnapshot {
     pub original_taskbar_al: Option<u32>,
     pub original_autostart: bool,
+    #[serde(default)]
+    pub original_work_area: Option<[i32; 4]>,
 }
 
 impl SystemSnapshot {
@@ -240,9 +249,22 @@ impl SystemSnapshot {
     pub fn capture_if_missing() -> Self {
         let path = Self::snapshot_path();
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(snap) = serde_json::from_str::<SystemSnapshot>(&text) {
+            if let Ok(mut snap) = serde_json::from_str::<SystemSnapshot>(&text) {
+                if snap.original_work_area.is_none() {
+                    snap.original_work_area = crate::win32::capture_work_area_rect();
+                    if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                        let _ = fs::write(&path, json);
+                    }
+                }
+                if let Some(wa) = snap.original_work_area {
+                    crate::win32::seed_original_work_area(wa);
+                }
                 return snap;
             }
+        }
+        let work_area = crate::win32::capture_work_area_rect();
+        if let Some(wa) = work_area {
+            crate::win32::seed_original_work_area(wa);
         }
         let snap = Self {
             original_taskbar_al: crate::win32::get_registry_dword(
@@ -250,6 +272,7 @@ impl SystemSnapshot {
                 "TaskbarAl",
             ),
             original_autostart: crate::win32::is_autostart_enabled(),
+            original_work_area: work_area,
         };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -270,10 +293,15 @@ impl SystemSnapshot {
         Self {
             original_taskbar_al: Some(1),
             original_autostart: false,
+            original_work_area: None,
         }
     }
 
     pub fn rollback_system(&self) {
-        crate::win32::rollback_windows_settings(self.original_taskbar_al, self.original_autostart);
+        crate::win32::rollback_windows_settings(
+            self.original_taskbar_al,
+            self.original_autostart,
+            self.original_work_area,
+        );
     }
 }

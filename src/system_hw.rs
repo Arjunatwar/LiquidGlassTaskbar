@@ -58,17 +58,8 @@ pub fn reserve_work_area_and_fit_windows(
     });
     let changed = cur != Some(target);
     if changed {
-        let mut rc = target;
-        unsafe {
-            if SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                &mut rc as *mut RECT as *mut c_void,
-                SPIF_SENDCHANGE,
-            ) != 0
-            {
-                mark_work_area_modified(true);
-            }
+        if set_system_work_area_fast(target) {
+            mark_work_area_modified(true);
         }
     }
 

@@ -530,6 +530,8 @@ pub const STGM_READ: u32 = 0;
 pub const SPI_SETWORKAREA: u32 = 47;
 pub const SPI_GETWORKAREA: u32 = 48;
 pub const SPIF_SENDCHANGE: u32 = 2;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
 pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
@@ -706,6 +708,7 @@ extern "system" {
     pub fn PostQuitMessage(nExitCode: i32);
     pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn SendNotifyMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageTimeoutW(
         hWnd: HWND,
         Msg: u32,
@@ -1813,19 +1816,29 @@ pub fn mark_work_area_modified(modified: bool) {
     WORK_AREA_MODIFIED_BY_US.store(modified, Ordering::SeqCst);
 }
 
+pub fn set_system_work_area_fast(mut r: RECT) -> bool {
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            &mut r as *mut RECT as *mut c_void,
+            0,
+        ) != 0
+        {
+            SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub fn restore_work_area_if_modified() {
     if !WORK_AREA_MODIFIED_BY_US.swap(false, Ordering::SeqCst) {
         return;
     }
-    if let Some(mut orig) = get_original_work_area_rect() {
-        unsafe {
-            SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                &mut orig as *mut RECT as *mut c_void,
-                SPIF_SENDCHANGE,
-            );
-        }
+    if let Some(orig) = get_original_work_area_rect() {
+        set_system_work_area_fast(orig);
     }
 }
 
@@ -1936,20 +1949,12 @@ pub fn rollback_windows_settings(
     if let Some(wa) = original_work_area {
         if wa[2] > wa[0] && wa[3] > wa[1] {
             WORK_AREA_MODIFIED_BY_US.store(false, Ordering::SeqCst);
-            let mut r = RECT {
+            set_system_work_area_fast(RECT {
                 left: wa[0],
                 top: wa[1],
                 right: wa[2],
                 bottom: wa[3],
-            };
-            unsafe {
-                SystemParametersInfoW(
-                    SPI_SETWORKAREA,
-                    0,
-                    &mut r as *mut RECT as *mut c_void,
-                    SPIF_SENDCHANGE,
-                );
-            }
+            });
         }
     } else {
         restore_work_area_if_modified();

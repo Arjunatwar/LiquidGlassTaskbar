@@ -2,7 +2,7 @@ use crate::apps::SystemStatus;
 use crate::config::{AppConfig, DockSize, GlassMaterial, TaskbarStyle};
 use crate::glass::{
     argb, draw_glyph_bluetooth, draw_glyph_lock, draw_glyph_snip, draw_glyph_sparkles,
-    draw_glyph_speaker, draw_glyph_wifi, draw_round_rect, draw_studio_gear_icon, draw_text,
+    draw_glyph_speaker, draw_glyph_wifi, draw_round_rect, draw_text, draw_win_taskview_icon,
     fill_round_rect, GpFontGuard, LayeredSurface,
 };
 use crate::win32::*;
@@ -25,8 +25,8 @@ pub enum ControlAction {
     SetMagnification(f32),
     ScreenSnip,
     NotificationCenter,
+    TaskView,
     LockScreen,
-    OpenStudio,
 }
 
 #[derive(Clone)]
@@ -850,7 +850,7 @@ unsafe fn draw_mac_control_center(
     let bot_items = [
         ("Display", ControlAction::OpenDisplaySettings),
         ("Lock PC", ControlAction::LockScreen),
-        ("Studio", ControlAction::OpenStudio),
+        ("Task View", ControlAction::TaskView),
     ];
     for (i, (lbl, act)) in bot_items.iter().enumerate() {
         let bx = x0 + i as f32 * (btn_w + gap);
@@ -1097,12 +1097,12 @@ unsafe fn draw_android_control_shade(
         palette.text_secondary,
     );
 
-    // 3 Circular Header Buttons: Settings, Lock, Studio
+    // 3 Circular Header Buttons: Notifications, Overview, Lock Screen
     let csz = 34.0 * s;
     let hdr_btns = [
-        (0u8, ControlAction::OpenDisplaySettings),
-        (1, ControlAction::LockScreen),
-        (2, ControlAction::OpenStudio),
+        (0u8, ControlAction::NotificationCenter),
+        (1, ControlAction::TaskView),
+        (2, ControlAction::LockScreen),
     ];
     for (i, (kind, act)) in hdr_btns.iter().enumerate() {
         let bx = x0 + inner_w - (3 - i) as f32 * (csz + 6.0 * s) + 6.0 * s;
@@ -1135,8 +1135,8 @@ unsafe fn draw_android_control_shade(
         draw_round_rect(gfx, bx, by, csz, csz, csz * 0.5, argb(95, 255, 255, 255), 1.0 * s);
         match kind {
             0 => draw_glyph_sparkles(gfx, bx + csz * 0.5, by + csz * 0.5, s * 0.85, argb(255, 255, 255, 255)),
-            1 => draw_glyph_lock(gfx, bx + csz * 0.5, by + csz * 0.5, s * 0.85, argb(255, 255, 255, 255)),
-            _ => draw_studio_gear_icon(gfx, bx + 6.0 * s, by + 6.0 * s, csz - 12.0 * s),
+            1 => draw_win_taskview_icon(gfx, bx + 5.0 * s, by + 5.0 * s, csz - 10.0 * s),
+            _ => draw_glyph_lock(gfx, bx + csz * 0.5, by + csz * 0.5, s * 0.85, argb(255, 255, 255, 255)),
         }
     }
 

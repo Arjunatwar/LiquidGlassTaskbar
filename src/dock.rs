@@ -7,9 +7,8 @@ use crate::config::{AppConfig, PinnedApp, TaskbarStyle};
 use crate::glass::{
     argb, draw_android_drawer_icon, draw_android_nav_icon, draw_app_icon,
     draw_mac_launchpad_icon, draw_mac_trash_icon, draw_round_rect, draw_search_icon,
-    draw_status_cluster_icons, draw_studio_gear_icon, draw_text, draw_win_taskview_icon,
-    draw_windows_logo_icon, fill_round_rect, measure_text_width, GpBrushGuard, GpFontGuard,
-    LayeredSurface,
+    draw_status_cluster_icons, draw_text, draw_win_taskview_icon, draw_windows_logo_icon,
+    fill_round_rect, measure_text_width, GpBrushGuard, GpFontGuard, LayeredSurface,
 };
 use crate::win32::*;
 use std::ffi::c_void;
@@ -34,7 +33,6 @@ pub enum DockItemKind {
     App(usize),
     Divider,
     StatusPill,
-    StudioBtn,
     Trash,
 }
 
@@ -432,7 +430,7 @@ impl DockController {
                     } else {
                         0.0
                     });
-                let count = 3 + self.entries.len();
+                let count = 2 + self.entries.len();
                 let raw_slot = icon_sz + 14.0 * s;
                 let max_pill = (mon_w - 28.0 * s).max(320.0 * s);
                 let avail_for_icons = (max_pill - fixed_overhead).max(120.0 * s);
@@ -512,18 +510,6 @@ impl DockController {
                 }
 
                 items.push(LayoutItem {
-                    kind: DockItemKind::StudioBtn,
-                    x: cx,
-                    y: item_y,
-                    w: icon_sz,
-                    h: icon_sz,
-                    tooltip: "Liquid Glass Studio".to_string(),
-                    hover: 0.0,
-                    bounce: 0.0,
-                });
-                cx += slot;
-
-                items.push(LayoutItem {
                     kind: DockItemKind::Trash,
                     x: cx,
                     y: item_y,
@@ -555,13 +541,13 @@ impl DockController {
                 let fixed_overhead = 28.0 * s
                     + (nav_sz + 4.0 * s) * 2.0
                     + 10.0 * s
-                    + 32.0 * s
+                    + 30.0 * s
                     + (if cfg.show_status_pill {
-                        status_w + 10.0 * s
+                        status_w + 18.0 * s
                     } else {
                         0.0
                     });
-                let count = 2 + self.entries.len();
+                let count = 1 + self.entries.len();
                 let raw_tile = icon_sz + 4.0 * s;
                 let raw_slot = raw_tile + 11.0 * s;
                 let max_pill = (mon_w - 28.0 * s).max(360.0 * s);
@@ -649,19 +635,19 @@ impl DockController {
                     cx += slot;
                 }
 
-                items.push(LayoutItem {
-                    kind: DockItemKind::Divider,
-                    x: cx + 2.0 * s,
-                    y: top_headroom + 14.0 * s,
-                    w: 1.4 * s,
-                    h: bar_h - 28.0 * s,
-                    tooltip: String::new(),
-                    hover: 0.0,
-                    bounce: 0.0,
-                });
-                cx += 14.0 * s;
-
                 if cfg.show_status_pill {
+                    items.push(LayoutItem {
+                        kind: DockItemKind::Divider,
+                        x: cx + 2.0 * s,
+                        y: top_headroom + 14.0 * s,
+                        w: 1.4 * s,
+                        h: bar_h - 28.0 * s,
+                        tooltip: String::new(),
+                        hover: 0.0,
+                        bounce: 0.0,
+                    });
+                    cx += 14.0 * s;
+
                     items.push(LayoutItem {
                         kind: DockItemKind::StatusPill,
                         x: cx,
@@ -672,20 +658,10 @@ impl DockController {
                         hover: 0.0,
                         bounce: 0.0,
                     });
-                    cx += status_w + 10.0 * s;
+                    cx += status_w + 14.0 * s;
+                } else if !self.entries.is_empty() {
+                    cx += 3.0 * s;
                 }
-
-                items.push(LayoutItem {
-                    kind: DockItemKind::StudioBtn,
-                    x: cx,
-                    y: item_y,
-                    w: icon_sz,
-                    h: icon_sz,
-                    tooltip: "Taskbar Studio".to_string(),
-                    hover: 0.0,
-                    bounce: 0.0,
-                });
-                cx += icon_sz + 14.0 * s;
 
                 let pill_w = (cx - side_pad).min(mon_w - 24.0 * s);
                 self.pill_rect = RectF {
@@ -705,11 +681,10 @@ impl DockController {
             TaskbarStyle::WindowsGlass | TaskbarStyle::NativeGlass | TaskbarStyle::Stock => {
                 let outer_margin = 10.0 * s;
                 let pill_w = (mon_w - outer_margin * 2.0 - side_pad * 2.0).max(480.0 * s);
-                let util_sz = (icon_sz * 0.88).round();
 
                 // Center cluster: Start + Search + Task View + Apps
                 let center_count = 3 + self.entries.len();
-                let left_reserved = util_sz + 26.0 * s;
+                let left_reserved = 18.0 * s;
                 let right_reserved = if cfg.show_status_pill {
                     status_w + 26.0 * s
                 } else {
@@ -724,18 +699,6 @@ impl DockController {
                 let center_w = center_count as f32 * slot - 12.0 * s * fit;
                 let mut cx = (side_pad + (pill_w - center_w) * 0.5)
                     .clamp(side_pad + left_reserved, side_pad + pill_w - right_reserved - center_w);
-
-                // Left Studio quick button
-                items.push(LayoutItem {
-                    kind: DockItemKind::StudioBtn,
-                    x: side_pad + 14.0 * s,
-                    y: top_headroom + (bar_h - util_sz) * 0.5,
-                    w: util_sz,
-                    h: util_sz,
-                    tooltip: "Liquid Glass Studio".to_string(),
-                    hover: 0.0,
-                    bounce: 0.0,
-                });
 
                 items.push(LayoutItem {
                     kind: DockItemKind::Launcher,
@@ -1139,7 +1102,6 @@ impl DockController {
                                 DockItemKind::WinTaskView => {
                                     draw_win_taskview_icon(gfx, dx, dy, draw_sz)
                                 }
-                                DockItemKind::StudioBtn => draw_studio_gear_icon(gfx, dx, dy, draw_sz),
                                 DockItemKind::Trash => draw_mac_trash_icon(gfx, dx, dy, draw_sz),
                                 DockItemKind::App(eidx) => {
                                     if let Some(entry) = entries.get(*eidx) {
@@ -1599,9 +1561,6 @@ impl DockController {
                     }
                 }
             }
-            DockItemKind::StudioBtn => unsafe {
-                PostMessageW(self.notify_hwnd, WM_APP_OPEN_STUDIO, 0, 0);
-            },
             DockItemKind::Trash => launch_app("shell:RecycleBinFolder", false),
             DockItemKind::App(eidx) => {
                 if let Some(entry) = self.entries.get(eidx) {

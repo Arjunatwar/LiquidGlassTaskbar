@@ -18,7 +18,7 @@ A lightweight, pure-native Windows 11 taskbar customizer written in Rust (`Win32
   - Automatic fullscreen detection hides the dock during fullscreen games and videos.
 - **Undo & Full Rollback**:
   - **Undo Change**: In-session configuration history stack lets you step backward through style, material, size, and pin edits.
-  - **Rollback to Stock**: Captures an initial snapshot of your Windows registry (`TaskbarAl` and startup key) on first run (`%APPDATA%\LiquidGlassTaskbar\rollback_snapshot.json`) and cleanly restores your original Windows taskbar visibility, DWM state, alignment, and startup entry via the Studio button, Tray/Dock context menus, or `--rollback`.
+  - **Rollback to Stock**: Captures an initial snapshot of your Windows registry (`TaskbarAl` and startup key) on first run (`%APPDATA%\LiquidGlassTaskbar\rollback_snapshot.json`) and cleanly restores your original Windows taskbar visibility, DWM state, alignment, and startup entry via the Studio window (opened from the Dock or Tray right-click menu), Tray/Dock context menus, or `--rollback`.
 
 ## Building & Running
 
@@ -40,4 +40,4 @@ cargo build --offline --release
 - **Middle-click / Shift+Click app icon**: Open a new instance.
 - **Shift+Click Launcher**: Open the native Windows Start Menu.
 - **Right-click app icon**: Focus, New Window, Pin / Unpin from Dock, or Close Window(s).
-- **Right-click dock or tray icon**: Quick-switch styles, open Studio, or Exit & Restore.
+- **Right-click dock or tray icon**: Quick-switch styles, open Liquid Glass Studio, undo/rollback, or Exit & Restore.

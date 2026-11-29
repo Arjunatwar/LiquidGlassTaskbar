@@ -755,9 +755,9 @@ fn handle_control_action(st: &mut AppState, act: ControlAction) {
             st.control_panel.hide();
             unsafe { LockWorkStation() };
         }
-        ControlAction::OpenStudio => {
+        ControlAction::TaskView => {
             st.control_panel.hide();
-            st.studio.show_and_focus();
+            send_win_combo(VK_TAB);
         }
         ControlAction::CycleMaterial => {
             push_history(st);

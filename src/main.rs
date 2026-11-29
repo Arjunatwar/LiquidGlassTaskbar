@@ -1,0 +1,705 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod apps;
+mod config;
+mod dock;
+mod drawer;
+mod glass;
+mod studio;
+mod win32;
+
+use apps::{
+    default_pinned_apps, discover_installed_apps, enumerate_live_windows, primary_monitor_rects,
+    IconCache, InstalledApp, SystemStatus,
+};
+use config::{AppConfig, SystemSnapshot, TaskbarStyle};
+use dock::{
+    DockController, DOCK_FWD_BASE, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK, WM_APP_OPEN_STUDIO,
+    WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_DRAWER, WM_APP_UNDO_CHANGE,
+};
+use drawer::{AppDrawer, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
+use glass::LayeredSurface;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use studio::{
+    StudioAction, StudioWindow, WM_APP_SHOW_STUDIO_IPC, WM_APP_STUDIO_CLICK, WM_APP_TRAY,
+};
+use win32::*;
+
+const TIMER_DEBOUNCE_REFRESH: usize = 10;
+const TIMER_STATUS_SYNC: usize = 11;
+const WM_APP_WINEVENT_DIRTY: u32 = WM_APP + 40;
+
+static CTRL_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+struct AppState {
+    cfg: AppConfig,
+    snapshot: SystemSnapshot,
+    history: Vec<AppConfig>,
+    icons: IconCache,
+    installed: Vec<InstalledApp>,
+    dock: Box<DockController>,
+    drawer: Box<AppDrawer>,
+    studio: Box<StudioWindow>,
+    pending_refresh: bool,
+}
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    restore_stock_taskbar();
+    FALSE
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    // Only care about top-level window events (OBJID_WINDOW = 0, CHILDID_SELF = 0)
+    if id_object != 0 || id_child != 0 || hwnd.is_null() {
+        return;
+    }
+    if event == EVENT_OBJECT_SHOW {
+        let mut cls = [0u16; 32];
+        let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if len > 0 {
+            let name = from_wide_slice(&cls[..len as usize]);
+            if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+                enforce_native_taskbar_hidden_if_needed();
+                return;
+            }
+        }
+    }
+    let ctrl = CTRL_HWND_RAW.load(Ordering::Relaxed) as HWND;
+    if !ctrl.is_null() {
+        PostMessageW(ctrl, WM_APP_WINEVENT_DIRTY, event as usize, 0);
+    }
+}
+
+fn run_self_test() -> i32 {
+    enable_dpi_awareness();
+    let _gdip = GdiPlusGuard::init();
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+    }
+
+    let t0 = unsafe { GetTickCount64() };
+    let (mon, work) = primary_monitor_rects();
+    let installed = discover_installed_apps();
+    let pinned = default_pinned_apps(&installed);
+    let live = enumerate_live_windows();
+    let mut icons = IconCache::new();
+    let entries = apps::build_dock_entries(&pinned, &live, &mut icons);
+    let status = SystemStatus::query();
+
+    // Benchmark offscreen Liquid Glass cached pill render
+    let mut surf = LayeredSurface::new();
+    let pill = RectF {
+        X: 16.0,
+        Y: 36.0,
+        Width: 680.0,
+        Height: 62.0,
+    };
+    let cfg = AppConfig::default();
+    surf.render_with_cached_pill(
+        712,
+        112,
+        pill,
+        24.0,
+        cfg.material,
+        cfg.style,
+        1.25,
+        None,
+        |gfx| unsafe {
+            for (i, e) in entries.iter().take(6).enumerate() {
+                let x = 32.0 + i as f32 * 56.0;
+                glass::draw_app_icon(gfx, e.icon.as_deref(), &e.name, x, 46.0, 42.0, None);
+            }
+        },
+    );
+    let t1 = unsafe { GetTickCount64() };
+    // Second frame tests cached pill fast-path
+    surf.render_with_cached_pill(
+        712,
+        112,
+        pill,
+        24.0,
+        cfg.material,
+        cfg.style,
+        1.25,
+        None,
+        |_| {},
+    );
+    let t2 = unsafe { GetTickCount64() };
+
+    let mut cfg_rt = AppConfig::default();
+    cfg_rt.style = TaskbarStyle::Android;
+    let json = serde_json::to_string(&cfg_rt).unwrap_or_default();
+    let parsed: Result<AppConfig, _> = serde_json::from_str(&json);
+    let snap = SystemSnapshot {
+        original_taskbar_al: Some(1),
+        original_autostart: false,
+    };
+    let snap_rt: Result<SystemSnapshot, _> =
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap_or_default());
+
+    println!("Monitor: {:?}, Work: {:?}", (mon.right - mon.left, mon.bottom - mon.top), (work.right - work.left, work.bottom - work.top));
+    println!("Installed apps discovered: {}", installed.len());
+    println!("Default pinned count: {}", pinned.len());
+    println!("Live top-level windows: {}", live.len());
+    println!("Dock entries built: {}", entries.len());
+    println!(
+        "System status: time={}, date={}, bat={:?}, vol={}%, online={}",
+        status.time_str, status.date_str, status.battery_pct, status.volume_pct, status.online
+    );
+    println!(
+        "Render timings: first={}ms, cached_fastpath={}ms, config_roundtrip={}",
+        t1.saturating_sub(t0),
+        t2.saturating_sub(t1),
+        parsed.is_ok()
+    );
+
+    unsafe { CoUninitialize() };
+    if installed.is_empty() || entries.is_empty() || parsed.is_err() || snap_rt.is_err() {
+        1
+    } else {
+        0
+    }
+}
+
+fn run_preview_export(out_dir: &str) -> i32 {
+    enable_dpi_awareness();
+    let _gdip = GdiPlusGuard::init();
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+    }
+    let _ = std::fs::create_dir_all(out_dir);
+    let installed = discover_installed_apps();
+    let mut cfg = AppConfig::default();
+    cfg.pinned_apps = default_pinned_apps(&installed);
+    let mut icons = IconCache::new();
+
+    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut dock = DockController::new(hinstance, std::ptr::null_mut());
+    let mut drawer = AppDrawer::new(hinstance, std::ptr::null_mut());
+    drawer.set_catalog(installed);
+    let mut studio = StudioWindow::new(hinstance, std::ptr::null_mut(), cfg.clone(), false);
+
+    cfg.style = TaskbarStyle::Mac;
+    dock.render_preview_bmp(&cfg, &mut icons, Some(4), &format!("{}\\preview_mac.bmp", out_dir));
+
+    cfg.style = TaskbarStyle::Android;
+    dock.render_preview_bmp(
+        &cfg,
+        &mut icons,
+        Some(5),
+        &format!("{}\\preview_android.bmp", out_dir),
+    );
+
+    cfg.style = TaskbarStyle::WindowsGlass;
+    dock.render_preview_bmp(
+        &cfg,
+        &mut icons,
+        Some(3),
+        &format!("{}\\preview_windows.bmp", out_dir),
+    );
+
+    cfg.style = TaskbarStyle::Mac;
+    drawer.render_preview_bmp(&cfg, &mut icons, &format!("{}\\preview_drawer.bmp", out_dir));
+    studio.render_preview_bmp(&cfg, &format!("{}\\preview_studio.bmp", out_dir));
+
+    unsafe { CoUninitialize() };
+    println!("Previews written to {}", out_dir);
+    0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--restore" || a == "--rollback") {
+        let snap = SystemSnapshot::load_or_default();
+        snap.rollback_system();
+        let mut cfg = AppConfig::load();
+        cfg.style = TaskbarStyle::Stock;
+        cfg.save();
+        return;
+    }
+    if args.iter().any(|a| a == "--test-render") {
+        std::process::exit(run_self_test());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--preview") {
+        let dir = args
+            .get(pos + 1)
+            .map(|s| s.as_str())
+            .unwrap_or("preview_out");
+        std::process::exit(run_preview_export(dir));
+    }
+
+    enable_dpi_awareness();
+    let _gdip = GdiPlusGuard::init();
+    let _safety = TaskbarSafetyGuard;
+
+    std::panic::set_hook(Box::new(|_| {
+        restore_stock_taskbar();
+    }));
+
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), TRUE);
+        CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+
+        let mutex_name = to_wide("Local\\LiquidGlassTaskbar_SingleInstance_v1");
+        let hmutex = CreateMutexW(std::ptr::null_mut(), TRUE, mutex_name.as_ptr());
+        if GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS: wake up existing studio window
+            let cls = to_wide("LGStudioWindow");
+            let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_APP_SHOW_STUDIO_IPC, 0, 0);
+            }
+            if !hmutex.is_null() {
+                CloseHandle(hmutex);
+            }
+            CoUninitialize();
+            return;
+        }
+
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let ctrl_cls = to_wide("LGControllerWindow");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(ctrl_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: ctrl_cls.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let ctrl_hwnd = CreateWindowExW(
+            0,
+            ctrl_cls.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            (-3isize) as HWND, // HWND_MESSAGE
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null_mut(),
+        );
+        CTRL_HWND_RAW.store(ctrl_hwnd as isize, Ordering::SeqCst);
+
+        let snapshot = SystemSnapshot::capture_if_missing();
+        let mut cfg = AppConfig::load();
+        // Allow optional CLI --style override for quick launching
+        if let Some(pos) = args.iter().position(|a| a == "--style") {
+            if let Some(val) = args.get(pos + 1) {
+                cfg.style = match val.to_lowercase().as_str() {
+                    "mac" => TaskbarStyle::Mac,
+                    "android" => TaskbarStyle::Android,
+                    "windows" | "win" => TaskbarStyle::WindowsGlass,
+                    "native" => TaskbarStyle::NativeGlass,
+                    "stock" | "default" => TaskbarStyle::Stock,
+                    _ => cfg.style,
+                };
+                cfg.save();
+            }
+        }
+
+        let installed = discover_installed_apps();
+        if cfg.pinned_apps.is_empty() {
+            cfg.pinned_apps = default_pinned_apps(&installed);
+            cfg.save();
+        }
+
+        let icons = IconCache::new();
+        let dock = DockController::new(hinstance, ctrl_hwnd);
+        let mut drawer = AppDrawer::new(hinstance, ctrl_hwnd);
+        drawer.set_catalog(installed.clone());
+        let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), true);
+
+        let mut state = Box::new(AppState {
+            cfg,
+            snapshot,
+            history: Vec::new(),
+            icons,
+            installed,
+            dock,
+            drawer,
+            studio,
+            pending_refresh: false,
+        });
+
+        SetWindowLongPtrW(
+            ctrl_hwnd,
+            GWLP_USERDATA,
+            &mut *state as *mut AppState as isize,
+        );
+
+        let state_ref = &mut *state;
+        state_ref
+            .dock
+            .apply_style_and_refresh(&state_ref.cfg, &mut state_ref.icons);
+
+        let hook_fg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let hook_min = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            std::ptr::null_mut(),
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let hook_obj = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
+            std::ptr::null_mut(),
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        SetTimer(ctrl_hwnd, TIMER_STATUS_SYNC, 4000, std::ptr::null());
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        KillTimer(ctrl_hwnd, TIMER_STATUS_SYNC);
+        if !hook_fg.is_null() {
+            UnhookWinEvent(hook_fg);
+        }
+        if !hook_min.is_null() {
+            UnhookWinEvent(hook_min);
+        }
+        if !hook_obj.is_null() {
+            UnhookWinEvent(hook_obj);
+        }
+        restore_stock_taskbar();
+        if !hmutex.is_null() {
+            CloseHandle(hmutex);
+        }
+        CoUninitialize();
+    }
+}
+
+unsafe extern "system" fn ctrl_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_APP_WINEVENT_DIRTY => {
+            if !st.pending_refresh {
+                st.pending_refresh = true;
+                SetTimer(hwnd, TIMER_DEBOUNCE_REFRESH, 65, std::ptr::null());
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_DEBOUNCE_REFRESH {
+                KillTimer(hwnd, TIMER_DEBOUNCE_REFRESH);
+                st.pending_refresh = false;
+                st.dock
+                    .refresh_windows_and_redraw(&st.cfg, &mut st.icons, false);
+            } else if wparam == TIMER_STATUS_SYNC {
+                st.dock.check_fullscreen_state(&st.cfg);
+                st.dock.refresh_status_if_changed(&st.cfg);
+            }
+            0
+        }
+        WM_APP_OPEN_STUDIO => {
+            st.studio.show_and_focus();
+            0
+        }
+        WM_APP_TOGGLE_DRAWER => {
+            st.drawer.toggle(
+                st.dock.monitor_rect(),
+                st.dock.dock_pill_top_screen_y(),
+                &st.cfg,
+                &mut st.icons,
+            );
+            0
+        }
+        WM_APP_SET_STYLE_ID => {
+            let style = match wparam {
+                0 => TaskbarStyle::Mac,
+                1 => TaskbarStyle::Android,
+                2 => TaskbarStyle::WindowsGlass,
+                3 => TaskbarStyle::NativeGlass,
+                _ => TaskbarStyle::Stock,
+            };
+            set_style(st, style);
+            0
+        }
+        WM_APP_UNDO_CHANGE => {
+            undo_last_change(st);
+            0
+        }
+        WM_APP_FULL_ROLLBACK => {
+            perform_full_rollback(st);
+            0
+        }
+        WM_APP_DRAWER_PIN_CHANGED => {
+            st.dock
+                .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+            0
+        }
+        WM_APP_EXIT_APP => {
+            restore_stock_taskbar();
+            PostQuitMessage(0);
+            0
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == 0x0203 {
+                st.studio.show_and_focus();
+            } else if ev == WM_RBUTTONUP {
+                if let Some(cmd) = st.studio.show_tray_menu(&st.cfg) {
+                    match cmd {
+                        1 => st.studio.show_and_focus(),
+                        10 => set_style(st, TaskbarStyle::Mac),
+                        11 => set_style(st, TaskbarStyle::Android),
+                        12 => set_style(st, TaskbarStyle::WindowsGlass),
+                        13 => set_style(st, TaskbarStyle::NativeGlass),
+                        14 => set_style(st, TaskbarStyle::Stock),
+                        15 => undo_last_change(st),
+                        16 => perform_full_rollback(st),
+                        99 => {
+                            restore_stock_taskbar();
+                            PostQuitMessage(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_STUDIO_CLICK => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            if let Some(action) = st.studio.handle_click(x, y) {
+                match action {
+                    StudioAction::HideToTray => st.studio.hide_to_tray(),
+                    StudioAction::Minimize => {
+                        ShowWindow(st.studio.hwnd, SW_MINIMIZE);
+                    }
+                    StudioAction::QuitRestore => {
+                        restore_stock_taskbar();
+                        PostQuitMessage(0);
+                    }
+                    StudioAction::SetStyle(style) => set_style(st, style),
+                    StudioAction::SetMaterial(mat) => {
+                        push_history(st);
+                        st.cfg.material = mat;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                    }
+                    StudioAction::SetDockSize(sz) => {
+                        push_history(st);
+                        st.cfg.dock_size = sz;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock
+                            .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                    }
+                    StudioAction::SetMagnification(m) => {
+                        push_history(st);
+                        st.cfg.magnification = match m {
+                            0 => 0.0,
+                            1 => 0.22,
+                            _ => 0.34,
+                        };
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock.render(&st.cfg);
+                    }
+                    StudioAction::ToggleFullscreenAutoHide => {
+                        push_history(st);
+                        st.cfg.auto_hide_fullscreen = !st.cfg.auto_hide_fullscreen;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock.check_fullscreen_state(&st.cfg);
+                    }
+                    StudioAction::ToggleStatusPill => {
+                        push_history(st);
+                        st.cfg.show_status_pill = !st.cfg.show_status_pill;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock
+                            .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                    }
+                    StudioAction::ToggleNativeCenter => {
+                        push_history(st);
+                        st.cfg.native_center_icons = !st.cfg.native_center_icons;
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        if st.cfg.style == TaskbarStyle::NativeGlass {
+                            st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                        }
+                    }
+                    StudioAction::ToggleAutostart => {
+                        set_autostart(!is_autostart_enabled());
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                    }
+                    StudioAction::OpenDrawer => {
+                        if !st.cfg.style.is_custom_dock() {
+                            set_style(st, TaskbarStyle::Android);
+                        }
+                        st.drawer.toggle(
+                            st.dock.monitor_rect(),
+                            st.dock.dock_pill_top_screen_y(),
+                            &st.cfg,
+                            &mut st.icons,
+                        );
+                    }
+                    StudioAction::ResetPins => {
+                        push_history(st);
+                        st.installed = discover_installed_apps();
+                        st.cfg.pinned_apps = default_pinned_apps(&st.installed);
+                        st.cfg.save();
+                        st.drawer.set_catalog(st.installed.clone());
+                        st.studio.sync_state_and_repaint(
+                            &st.cfg,
+                            st.history.len(),
+                            Some(("Pinned apps reset to defaults".to_string(), true)),
+                        );
+                        st.dock
+                            .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                    }
+                    StudioAction::UndoChange => undo_last_change(st),
+                    StudioAction::RollbackAll => perform_full_rollback(st),
+                }
+            }
+            0
+        }
+        m if m >= DOCK_FWD_BASE && m < DOCK_FWD_BASE + 0x400 => {
+            let orig = m - DOCK_FWD_BASE;
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            match orig {
+                WM_MOUSEMOVE => st.dock.handle_mouse_move(x, y, &st.cfg),
+                WM_MOUSELEAVE => st.dock.handle_mouse_leave(&st.cfg),
+                WM_LBUTTONUP => st.dock.handle_click(x, y, false, &st.cfg),
+                WM_MBUTTONUP => st.dock.handle_click(x, y, true, &st.cfg),
+                WM_RBUTTONUP => st
+                    .dock
+                    .handle_right_click(x, y, &mut st.cfg, &mut st.icons),
+                WM_TIMER if wparam == dock::TIMER_ANIM => st.dock.handle_anim_tick(&st.cfg),
+                _ => {}
+            }
+            0
+        }
+        m if m >= DRAWER_FWD_BASE && m < DRAWER_FWD_BASE + 0x400 => {
+            let orig = m - DRAWER_FWD_BASE;
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            match orig {
+                WM_MOUSEMOVE => st.drawer.handle_mouse_move(x, y, &mut st.icons),
+                WM_LBUTTONUP => st.drawer.handle_click(x, y),
+                WM_RBUTTONUP => st
+                    .drawer
+                    .handle_right_click(x, y, &mut st.cfg, &mut st.icons),
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    st.drawer.handle_scroll(delta, &mut st.icons);
+                }
+                WM_CHAR => st.drawer.handle_char(wparam as u16, &mut st.icons),
+                WM_KEYDOWN if wparam == VK_ESCAPE as usize => st.drawer.hide(),
+                _ => {}
+            }
+            0
+        }
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            restore_stock_taskbar();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn push_history(st: &mut AppState) {
+    if st.history.last() != Some(&st.cfg) {
+        if st.history.len() >= 30 {
+            st.history.remove(0);
+        }
+        st.history.push(st.cfg.clone());
+    }
+}
+
+fn set_style(st: &mut AppState, style: TaskbarStyle) {
+    if st.cfg.style != style {
+        push_history(st);
+    }
+    st.cfg.style = style;
+    st.cfg.save();
+    st.studio
+        .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+    st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+}
+
+fn undo_last_change(st: &mut AppState) {
+    if let Some(prev) = st.history.pop() {
+        st.cfg = prev;
+        st.cfg.save();
+        st.studio.sync_state_and_repaint(
+            &st.cfg,
+            st.history.len(),
+            Some(("Reverted to previous configuration".to_string(), true)),
+        );
+        st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+    } else {
+        st.studio.sync_state_and_repaint(
+            &st.cfg,
+            0,
+            Some(("Nothing to undo — use 'Rollback to Stock' to revert Windows settings".to_string(), false)),
+        );
+    }
+}
+
+fn perform_full_rollback(st: &mut AppState) {
+    st.drawer.hide();
+    st.dock.hide_windows();
+    st.snapshot.rollback_system();
+    st.history.clear();
+    st.cfg.style = TaskbarStyle::Stock;
+    st.cfg.save();
+    st.studio.sync_state_and_repaint(
+        &st.cfg,
+        0,
+        Some((
+            "Rolled back Windows taskbar, alignment, and startup settings to original snapshot"
+                .to_string(),
+            true,
+        )),
+    );
+}

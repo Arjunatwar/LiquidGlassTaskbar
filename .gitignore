@@ -1,0 +1,6 @@
+target/
+Cargo.lock
+*.bmp
+*.png
+preview_out/
+**/*.rs.bk

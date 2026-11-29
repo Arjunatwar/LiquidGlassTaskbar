@@ -614,6 +614,10 @@ impl LayeredSurface {
     }
 
     pub fn present_to_layered_window(&self, hwnd: HWND, x: i32, y: i32) {
+        self.present_to_layered_window_alpha(hwnd, x, y, 255);
+    }
+
+    pub fn present_to_layered_window_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
         if self.mem_dc.is_null() || self.width <= 0 || self.height <= 0 {
             return;
         }
@@ -627,7 +631,7 @@ impl LayeredSurface {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA,
             };
             UpdateLayeredWindow(
@@ -1203,4 +1207,83 @@ unsafe fn create_arc_path(
     }
     (gdip().add_path_arc)(path, x, y, w, h, start, sweep);
     Some(GpPathGuard(path))
+}
+
+pub unsafe fn draw_glyph_wifi(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.65 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let wy = cy + 4.5 * s;
+        for rad in [10.5 * s, 7.0 * s, 3.6 * s] {
+            if let Some(arc) = create_arc_path(cx - rad, wy - rad, rad * 2.0, rad * 2.0, 225.0, 90.0) {
+                (gdip().draw_path)(gfx, pen, arc.0);
+            }
+        }
+    }
+    fill_round_rect(gfx, cx - 1.5 * s, cy + 3.0 * s, 3.0 * s, 3.0 * s, 1.5 * s, col);
+}
+
+pub unsafe fn draw_glyph_bluetooth(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let h = 6.5 * s;
+        let w = 4.0 * s;
+        (gdip().draw_line)(gfx, pen, cx, cy - h, cx, cy + h);
+        (gdip().draw_line)(gfx, pen, cx, cy - h, cx + w, cy - h * 0.45);
+        (gdip().draw_line)(gfx, pen, cx + w, cy - h * 0.45, cx - w * 0.85, cy + h * 0.45);
+        (gdip().draw_line)(gfx, pen, cx, cy + h, cx + w, cy + h * 0.45);
+        (gdip().draw_line)(gfx, pen, cx + w, cy + h * 0.45, cx - w * 0.85, cy - h * 0.45);
+    }
+}
+
+pub unsafe fn draw_glyph_snip(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let r = 6.0 * s;
+    draw_round_rect(gfx, cx - r, cy - r, r * 2.0, r * 2.0, 2.8 * s, col, (1.5 * s).max(1.2));
+    fill_round_rect(gfx, cx - 2.2 * s, cy - 2.2 * s, 4.4 * s, 4.4 * s, 2.2 * s, col);
+}
+
+pub unsafe fn draw_glyph_lock(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let bw = 11.0 * s;
+    let bh = 8.5 * s;
+    fill_round_rect(gfx, cx - bw * 0.5, cy - 1.0 * s, bw, bh, 2.5 * s, col);
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.6 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let sr = 3.6 * s;
+        if let Some(arc) = create_arc_path(cx - sr, cy - 5.2 * s, sr * 2.0, sr * 2.0, 180.0, 180.0) {
+            (gdip().draw_path)(gfx, pen, arc.0);
+        }
+    }
+}
+
+pub unsafe fn draw_glyph_speaker(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, muted: bool, col: u32) {
+    fill_round_rect(gfx, cx - 6.0 * s, cy - 2.5 * s, 3.6 * s, 5.0 * s, 1.0 * s, col);
+    fill_round_rect(gfx, cx - 3.2 * s, cy - 4.8 * s, 3.4 * s, 9.6 * s, 1.2 * s, col);
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        if muted {
+            (gdip().draw_line)(gfx, pen, cx + 2.0 * s, cy - 3.5 * s, cx + 6.8 * s, cy + 3.5 * s);
+            (gdip().draw_line)(gfx, pen, cx + 6.8 * s, cy - 3.5 * s, cx + 2.0 * s, cy + 3.5 * s);
+        } else {
+            for r in [4.0 * s, 7.0 * s] {
+                if let Some(a) = create_arc_path(cx - r, cy - r, r * 2.0, r * 2.0, -45.0, 90.0) {
+                    (gdip().draw_path)(gfx, pen, a.0);
+                }
+            }
+        }
+    }
+}
+
+pub unsafe fn draw_glyph_sparkles(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.6 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let r = 6.2 * s;
+        (gdip().draw_line)(gfx, pen, cx, cy - r, cx, cy + r);
+        (gdip().draw_line)(gfx, pen, cx - r, cy, cx + r, cy);
+        (gdip().draw_line)(gfx, pen, cx - r * 0.65, cy - r * 0.65, cx + r * 0.65, cy + r * 0.65);
+        (gdip().draw_line)(gfx, pen, cx + r * 0.65, cy - r * 0.65, cx - r * 0.65, cy + r * 0.65);
+    }
 }

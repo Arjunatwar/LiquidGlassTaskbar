@@ -2,6 +2,7 @@
 
 mod apps;
 mod config;
+mod control_panel;
 mod dock;
 mod drawer;
 mod glass;
@@ -12,10 +13,11 @@ use apps::{
     default_pinned_apps, discover_installed_apps, enumerate_live_windows, primary_monitor_rects,
     IconCache, InstalledApp, SystemStatus,
 };
-use config::{AppConfig, SystemSnapshot, TaskbarStyle};
+use config::{AppConfig, GlassMaterial, SystemSnapshot, TaskbarStyle};
+use control_panel::{ControlAction, ControlPanel, CP_FWD_BASE};
 use dock::{
     DockController, DOCK_FWD_BASE, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK, WM_APP_OPEN_STUDIO,
-    WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_DRAWER, WM_APP_UNDO_CHANGE,
+    WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER, WM_APP_UNDO_CHANGE,
 };
 use drawer::{AppDrawer, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
 use glass::LayeredSurface;
@@ -39,6 +41,7 @@ struct AppState {
     installed: Vec<InstalledApp>,
     dock: Box<DockController>,
     drawer: Box<AppDrawer>,
+    control_panel: Box<ControlPanel>,
     studio: Box<StudioWindow>,
     pending_refresh: bool,
 }
@@ -185,18 +188,21 @@ fn run_preview_export(out_dir: &str) -> i32 {
     let mut dock = DockController::new(hinstance, std::ptr::null_mut());
     let mut drawer = AppDrawer::new(hinstance, std::ptr::null_mut());
     drawer.set_catalog(installed);
+    let mut cp = ControlPanel::new(hinstance, std::ptr::null_mut());
     let mut studio = StudioWindow::new(hinstance, std::ptr::null_mut(), cfg.clone(), false);
 
     cfg.style = TaskbarStyle::Mac;
-    dock.render_preview_bmp(&cfg, &mut icons, Some(4), &format!("{}\\preview_mac.bmp", out_dir));
+    dock.render_preview_bmp(&cfg, &mut icons, Some(3), &format!("{}\\preview_mac.bmp", out_dir));
+    cp.render_preview_bmp(&cfg, &format!("{}\\preview_cp_mac.bmp", out_dir));
 
     cfg.style = TaskbarStyle::Android;
     dock.render_preview_bmp(
         &cfg,
         &mut icons,
-        Some(5),
+        Some(4),
         &format!("{}\\preview_android.bmp", out_dir),
     );
+    cp.render_preview_bmp(&cfg, &format!("{}\\preview_cp_android.bmp", out_dir));
 
     cfg.style = TaskbarStyle::WindowsGlass;
     dock.render_preview_bmp(
@@ -325,6 +331,7 @@ fn main() {
         let dock = DockController::new(hinstance, ctrl_hwnd);
         let mut drawer = AppDrawer::new(hinstance, ctrl_hwnd);
         drawer.set_catalog(installed.clone());
+        let control_panel = ControlPanel::new(hinstance, ctrl_hwnd);
         let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), true);
 
         let mut state = Box::new(AppState {
@@ -335,6 +342,7 @@ fn main() {
             installed,
             dock,
             drawer,
+            control_panel,
             studio,
             pending_refresh: false,
         });
@@ -441,11 +449,22 @@ unsafe extern "system" fn ctrl_wnd_proc(
             0
         }
         WM_APP_TOGGLE_DRAWER => {
+            st.control_panel.hide();
             st.drawer.toggle(
                 st.dock.monitor_rect(),
                 st.dock.dock_pill_top_screen_y(),
                 &st.cfg,
                 &mut st.icons,
+            );
+            0
+        }
+        WM_APP_TOGGLE_CONTROL_PANEL => {
+            st.drawer.hide();
+            st.control_panel.toggle(
+                st.dock.monitor_rect(),
+                st.dock.status_pill_center_x(),
+                st.dock.dock_pill_top_screen_y(),
+                &st.cfg,
             );
             0
         }
@@ -635,7 +654,31 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 }
                 WM_CHAR => st.drawer.handle_char(wparam as u16, &mut st.icons),
                 WM_KEYDOWN if wparam == VK_ESCAPE as usize => st.drawer.hide(),
+                WM_TIMER => st.drawer.handle_anim_tick(),
                 _ => {}
+            }
+            0
+        }
+        m if m >= CP_FWD_BASE && m < CP_FWD_BASE + 0x400 => {
+            let orig = m - CP_FWD_BASE;
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let mut action_to_run: Option<ControlAction> = None;
+            match orig {
+                WM_MOUSEMOVE => {
+                    action_to_run = st.control_panel.handle_mouse_move(x, y, &mut st.cfg);
+                }
+                WM_LBUTTONDOWN => {
+                    action_to_run = st.control_panel.handle_mouse_down(x, y, &mut st.cfg);
+                }
+                WM_LBUTTONUP => {
+                    action_to_run = st.control_panel.handle_mouse_up(x, y);
+                }
+                WM_TIMER => st.control_panel.handle_anim_tick(&st.cfg),
+                _ => {}
+            }
+            if let Some(act) = action_to_run {
+                handle_control_action(st, act);
             }
             0
         }
@@ -686,7 +729,101 @@ fn undo_last_change(st: &mut AppState) {
     }
 }
 
+fn handle_control_action(st: &mut AppState, act: ControlAction) {
+    match act {
+        ControlAction::OpenWifi => {
+            st.control_panel.hide();
+            open_uri("ms-settings:network-wifi");
+        }
+        ControlAction::OpenBluetooth => {
+            st.control_panel.hide();
+            open_uri("ms-settings:bluetooth");
+        }
+        ControlAction::OpenDisplaySettings => {
+            st.control_panel.hide();
+            open_uri("ms-settings:display");
+        }
+        ControlAction::NotificationCenter => {
+            st.control_panel.hide();
+            send_win_combo(VK_N);
+        }
+        ControlAction::ScreenSnip => {
+            st.control_panel.hide();
+            send_win_shift_s();
+        }
+        ControlAction::LockScreen => {
+            st.control_panel.hide();
+            unsafe { LockWorkStation() };
+        }
+        ControlAction::OpenStudio => {
+            st.control_panel.hide();
+            st.studio.show_and_focus();
+        }
+        ControlAction::CycleMaterial => {
+            push_history(st);
+            st.cfg.material = match st.cfg.material {
+                GlassMaterial::Crystal => GlassMaterial::Frosted,
+                GlassMaterial::Frosted => GlassMaterial::Obsidian,
+                GlassMaterial::Obsidian => GlassMaterial::Aurora,
+                GlassMaterial::Aurora => GlassMaterial::Crystal,
+            };
+            st.cfg.save();
+            st.studio
+                .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+            st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+            st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::CycleStyle => {
+            let next = match st.cfg.style {
+                TaskbarStyle::Mac => TaskbarStyle::Android,
+                TaskbarStyle::Android => TaskbarStyle::WindowsGlass,
+                _ => TaskbarStyle::Mac,
+            };
+            set_style(st, next);
+            st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::SetDockSize(sz) => {
+            push_history(st);
+            st.cfg.dock_size = sz;
+            st.cfg.save();
+            st.studio
+                .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+            st.dock
+                .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+            st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::ToggleAutoHideFullscreen => {
+            push_history(st);
+            st.cfg.auto_hide_fullscreen = !st.cfg.auto_hide_fullscreen;
+            st.cfg.save();
+            st.studio
+                .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+            st.dock.check_fullscreen_state(&st.cfg);
+            st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::ToggleMute => {
+            toggle_master_mute();
+            st.control_panel.refresh_with_cfg(&st.cfg);
+            st.dock.refresh_status_if_changed(&st.cfg);
+        }
+        ControlAction::SetVolume(v) => {
+            set_master_volume(v);
+            st.control_panel.redraw(&st.cfg);
+            st.dock.refresh_status_if_changed(&st.cfg);
+        }
+        ControlAction::SetMagnification(m) => {
+            st.cfg.magnification = m.clamp(0.0, 0.40);
+            st.cfg.save();
+            st.studio
+                .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+            st.dock.render(&st.cfg);
+            st.control_panel.redraw(&st.cfg);
+        }
+    }
+}
+
 fn perform_full_rollback(st: &mut AppState) {
+    st.control_panel.hide();
     st.drawer.hide();
     st.dock.hide_windows();
     st.snapshot.rollback_system();

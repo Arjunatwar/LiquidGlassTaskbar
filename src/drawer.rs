@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub const WM_APP_DRAWER_PIN_CHANGED: u32 = WM_APP + 20;
 pub const DRAWER_FWD_BASE: u32 = WM_APP + 0x1000;
+const TIMER_DRAWER_ANIM: usize = 2;
 
 const COLS: usize = 6;
 
@@ -29,6 +30,8 @@ pub struct AppDrawer {
     win_w: i32,
     win_h: i32,
     pad: f32,
+    open_anim: f32,
+    anim_running: bool,
     material: GlassMaterial,
     style: TaskbarStyle,
     notify_hwnd: HWND,
@@ -53,6 +56,8 @@ impl AppDrawer {
             win_w: 640,
             win_h: 480,
             pad: 16.0,
+            open_anim: 1.0,
+            anim_running: false,
             material: GlassMaterial::Crystal,
             style: TaskbarStyle::Android,
             notify_hwnd,
@@ -143,6 +148,10 @@ impl AppDrawer {
             return;
         }
         self.visible = false;
+        if self.anim_running {
+            unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
+            self.anim_running = false;
+        }
         unsafe {
             ShowWindow(self.surface_hwnd, SW_HIDE);
             ShowWindow(self.backdrop_hwnd, SW_HIDE);
@@ -179,6 +188,7 @@ impl AppDrawer {
         self.win_y = (dock_top_y - self.win_h + (self.pad * 0.4) as i32).max(mon_rect.top + 8);
 
         self.sync_backdrop(pill_w.round() as i32, pill_h.round() as i32);
+        self.open_anim = 0.0;
         self.visible = true;
         self.redraw(icons);
 
@@ -203,6 +213,52 @@ impl AppDrawer {
             );
             SetForegroundWindow(self.surface_hwnd);
         }
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe { SetTimer(self.surface_hwnd, TIMER_DRAWER_ANIM, 16, std::ptr::null()) };
+        }
+    }
+
+    pub fn handle_anim_tick(&mut self) {
+        if !self.visible {
+            if self.anim_running {
+                unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
+                self.anim_running = false;
+            }
+            return;
+        }
+        self.open_anim = (self.open_anim + 0.14).min(1.0);
+        self.present_animated();
+        if self.open_anim >= 1.0 && self.anim_running {
+            unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
+            self.anim_running = false;
+        }
+    }
+
+    fn present_animated(&self) {
+        let t = self.open_anim.clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let dy = ((1.0 - ease) * 20.0 * self.scale).round() as i32;
+        let alpha = (ease * 255.0).round().clamp(12.0, 255.0) as u8;
+        let pw = self.win_w - (self.pad * 2.0).round() as i32;
+        let ph = self.win_h - (self.pad * 2.0).round() as i32;
+        unsafe {
+            SetWindowPos(
+                self.backdrop_hwnd,
+                HWND_TOPMOST,
+                self.win_x + self.pad as i32 + 2,
+                self.win_y + dy + self.pad as i32 + 2,
+                (pw - 4).max(10),
+                (ph - 4).max(10),
+                SWP_NOACTIVATE,
+            );
+        }
+        self.surface.present_to_layered_window_alpha(
+            self.surface_hwnd,
+            self.win_x,
+            self.win_y + dy,
+            alpha,
+        );
     }
 
     pub fn render_preview_bmp(&mut self, cfg: &AppConfig, icons: &mut IconCache, path: &str) {
@@ -217,6 +273,7 @@ impl AppDrawer {
         self.win_w = (pill_w + self.pad * 2.0).round() as i32;
         self.win_h = (pill_h + self.pad * 2.0).round() as i32;
         self.hovered_idx = Some(1);
+        self.open_anim = 1.0;
         self.visible = true;
         self.redraw(icons);
         self.visible = false;
@@ -507,8 +564,7 @@ impl AppDrawer {
             },
         );
 
-        self.surface
-            .present_to_layered_window(self.surface_hwnd, self.win_x, self.win_y);
+        self.present_animated();
     }
 
     fn hit_test_item(&self, px: i32, py: i32) -> Option<usize> {
@@ -679,10 +735,20 @@ unsafe extern "system" fn surface_wnd_proc(
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppDrawer;
     if !ptr.is_null() {
-        let notify = (*ptr).notify_hwnd;
+        let drawer = &*ptr;
+        let notify = drawer.notify_hwnd;
+        if msg == WM_SETCURSOR {
+            let cur = if drawer.hovered_idx.is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+            return TRUE as LRESULT;
+        }
         match msg {
             WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR
-            | WM_KEYDOWN => {
+            | WM_KEYDOWN | WM_TIMER => {
                 PostMessageW(
                     notify,
                     DRAWER_FWD_BASE + (msg & 0x3FF),

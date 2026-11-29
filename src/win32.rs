@@ -810,6 +810,7 @@ extern "system" {
     pub fn CopyIcon(hIcon: HICON) -> HICON;
     pub fn MessageBeep(uType: u32) -> BOOL;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
+    pub fn LockWorkStation() -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -1467,72 +1468,157 @@ pub unsafe fn get_window_aumid(hwnd: HWND) -> Option<String> {
     result
 }
 
+unsafe fn with_audio_endpoint<T, F: FnOnce(*mut c_void) -> T>(f: F) -> Option<T> {
+    let mut enumerator: *mut c_void = std::ptr::null_mut();
+    if CoCreateInstance(
+        &CLSID_MMDeviceEnumerator,
+        std::ptr::null_mut(),
+        CLSCTX_ALL,
+        &IID_IMMDeviceEnumerator,
+        &mut enumerator,
+    ) != 0
+        || enumerator.is_null()
+    {
+        return None;
+    }
+
+    let vtbl_enum = *(enumerator as *const *const *const c_void);
+    let get_default: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(*vtbl_enum.add(4));
+    let mut device: *mut c_void = std::ptr::null_mut();
+    let hr = get_default(enumerator, 0, 1, &mut device);
+    com_release(enumerator);
+    if hr != 0 || device.is_null() {
+        return None;
+    }
+
+    let vtbl_dev = *(device as *const *const *const c_void);
+    let activate: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT = std::mem::transmute(*vtbl_dev.add(3));
+    let mut ep_vol: *mut c_void = std::ptr::null_mut();
+    let hr2 = activate(
+        device,
+        &IID_IAudioEndpointVolume,
+        CLSCTX_ALL,
+        std::ptr::null_mut(),
+        &mut ep_vol,
+    );
+    com_release(device);
+    if hr2 != 0 || ep_vol.is_null() {
+        return None;
+    }
+
+    let res = f(ep_vol);
+    com_release(ep_vol);
+    Some(res)
+}
+
 pub fn read_master_volume() -> (u32, bool) {
     unsafe {
-        let mut enumerator: *mut c_void = std::ptr::null_mut();
-        if CoCreateInstance(
-            &CLSID_MMDeviceEnumerator,
-            std::ptr::null_mut(),
-            CLSCTX_ALL,
-            &IID_IMMDeviceEnumerator,
-            &mut enumerator,
-        ) != 0
-            || enumerator.is_null()
-        {
-            return (100, false);
-        }
+        with_audio_endpoint(|ep_vol| {
+            let vtbl_vol = *(ep_vol as *const *const *const c_void);
+            let get_scalar: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT =
+                std::mem::transmute(*vtbl_vol.add(9));
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(*vtbl_vol.add(15));
+            let mut level = 1.0f32;
+            let mut muted = FALSE;
+            let _ = get_scalar(ep_vol, &mut level);
+            let _ = get_mute(ep_vol, &mut muted);
+            let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+            (pct, muted != 0)
+        })
+        .unwrap_or((100, false))
+    }
+}
 
-        let vtbl_enum = *(enumerator as *const *const *const c_void);
-        // GetDefaultAudioEndpoint is slot 4
-        let get_default: unsafe extern "system" fn(
-            *mut c_void,
-            u32,
-            u32,
-            *mut *mut c_void,
-        ) -> HRESULT = std::mem::transmute(*vtbl_enum.add(4));
-        let mut device: *mut c_void = std::ptr::null_mut();
-        let hr = get_default(enumerator, 0 /* eRender */, 1 /* eMultimedia */, &mut device);
-        com_release(enumerator);
-        if hr != 0 || device.is_null() {
-            return (100, false);
-        }
+pub fn set_master_volume(scalar: f32) {
+    unsafe {
+        let _ = with_audio_endpoint(|ep_vol| {
+            let vtbl_vol = *(ep_vol as *const *const *const c_void);
+            // SetMasterVolumeLevelScalar is slot 7, SetMute is slot 14
+            let set_scalar: unsafe extern "system" fn(
+                *mut c_void,
+                f32,
+                *const GUID,
+            ) -> HRESULT = std::mem::transmute(*vtbl_vol.add(7));
+            let set_mute: unsafe extern "system" fn(
+                *mut c_void,
+                BOOL,
+                *const GUID,
+            ) -> HRESULT = std::mem::transmute(*vtbl_vol.add(14));
+            let v = scalar.clamp(0.0, 1.0);
+            if v > 0.005 {
+                let _ = set_mute(ep_vol, FALSE, std::ptr::null());
+            }
+            let _ = set_scalar(ep_vol, v, std::ptr::null());
+        });
+    }
+}
 
-        let vtbl_dev = *(device as *const *const *const c_void);
-        // IMMDevice::Activate is slot 3
-        let activate: unsafe extern "system" fn(
-            *mut c_void,
-            *const GUID,
-            u32,
-            *mut c_void,
-            *mut *mut c_void,
-        ) -> HRESULT = std::mem::transmute(*vtbl_dev.add(3));
-        let mut ep_vol: *mut c_void = std::ptr::null_mut();
-        let hr2 = activate(
-            device,
-            &IID_IAudioEndpointVolume,
-            CLSCTX_ALL,
+pub fn toggle_master_mute() -> bool {
+    unsafe {
+        with_audio_endpoint(|ep_vol| {
+            let vtbl_vol = *(ep_vol as *const *const *const c_void);
+            let set_mute: unsafe extern "system" fn(
+                *mut c_void,
+                BOOL,
+                *const GUID,
+            ) -> HRESULT = std::mem::transmute(*vtbl_vol.add(14));
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(*vtbl_vol.add(15));
+            let mut muted = FALSE;
+            let _ = get_mute(ep_vol, &mut muted);
+            let next = if muted == 0 { TRUE } else { FALSE };
+            let _ = set_mute(ep_vol, next, std::ptr::null());
+            next != 0
+        })
+        .unwrap_or(false)
+    }
+}
+
+pub fn open_uri(uri: &str) {
+    unsafe {
+        let w = to_wide(uri);
+        ShellExecuteW(
             std::ptr::null_mut(),
-            &mut ep_vol,
+            std::ptr::null(),
+            w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
         );
-        com_release(device);
-        if hr2 != 0 || ep_vol.is_null() {
-            return (100, false);
-        }
+    }
+}
 
-        let vtbl_vol = *(ep_vol as *const *const *const c_void);
-        // GetMasterVolumeLevelScalar is slot 9, GetMute is slot 15
-        let get_scalar: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT =
-            std::mem::transmute(*vtbl_vol.add(9));
-        let get_mute: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
-            std::mem::transmute(*vtbl_vol.add(15));
-        let mut level = 1.0f32;
-        let mut muted = FALSE;
-        let _ = get_scalar(ep_vol, &mut level);
-        let _ = get_mute(ep_vol, &mut muted);
-        com_release(ep_vol);
-
-        let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
-        (pct, muted != 0)
+pub fn send_win_shift_s() {
+    unsafe {
+        let key = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            key(VK_LWIN, false),
+            key(VK_SHIFT, false),
+            key(VK_S, false),
+            key(VK_S, true),
+            key(VK_SHIFT, true),
+            key(VK_LWIN, true),
+        ];
+        SendInput(6, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
     }
 }
 

@@ -21,12 +21,12 @@ pub const WM_APP_SET_STYLE_ID: u32 = WM_APP + 12;
 pub const WM_APP_EXIT_APP: u32 = WM_APP + 13;
 pub const WM_APP_UNDO_CHANGE: u32 = WM_APP + 14;
 pub const WM_APP_FULL_ROLLBACK: u32 = WM_APP + 15;
+pub const WM_APP_TOGGLE_CONTROL_PANEL: u32 = WM_APP + 16;
 pub const DOCK_FWD_BASE: u32 = WM_APP + 0x2000;
 
 #[derive(Clone)]
 pub enum DockItemKind {
     Launcher,
-    AndroidBack,
     AndroidHome,
     AndroidOverview,
     WinSearch,
@@ -70,6 +70,11 @@ pub struct DockController {
     mouse_x: f32,
     mouse_y: f32,
     anim_running: bool,
+    enter_anim: f32,
+    spot_x: f32,
+    spot_w: f32,
+    spot_alpha: f32,
+    tip_alpha: f32,
     hidden_for_fullscreen: bool,
     visible: bool,
     status: SystemStatus,
@@ -99,6 +104,11 @@ impl DockController {
             mouse_x: -1.0,
             mouse_y: -1.0,
             anim_running: false,
+            enter_anim: 1.0,
+            spot_x: 0.0,
+            spot_w: 0.0,
+            spot_alpha: 0.0,
+            tip_alpha: 0.0,
             hidden_for_fullscreen: false,
             visible: false,
             status: SystemStatus::query(),
@@ -185,16 +195,34 @@ impl DockController {
         self.win_y + self.pill_rect.Y.round() as i32
     }
 
+    pub fn status_pill_center_x(&self) -> i32 {
+        for item in &self.items {
+            if matches!(item.kind, DockItemKind::StatusPill) {
+                return self.win_x + (item.x + item.w * 0.5).round() as i32;
+            }
+        }
+        self.win_x + self.win_w - (140.0 * self.scale).round() as i32
+    }
+
     pub fn monitor_rect(&self) -> RECT {
         self.mon_rect
     }
 
     pub fn apply_style_and_refresh(&mut self, cfg: &AppConfig, icons: &mut IconCache) {
+        let style_changed = self.last_cfg_style != cfg.style;
         self.last_cfg_style = cfg.style;
         match cfg.style {
             TaskbarStyle::Mac | TaskbarStyle::Android | TaskbarStyle::WindowsGlass => {
                 set_native_taskbar_hidden(true);
+                if style_changed {
+                    self.enter_anim = 0.0;
+                    self.spot_alpha = 0.0;
+                    self.tip_alpha = 0.0;
+                }
                 self.refresh_windows_and_redraw(cfg, icons, true);
+                if style_changed && self.visible {
+                    self.ensure_anim_timer();
+                }
             }
             TaskbarStyle::NativeGlass => {
                 self.hide_windows();
@@ -219,21 +247,29 @@ impl DockController {
         self.entries = build_dock_entries(&cfg.pinned_apps, &live, icons);
         self.status = SystemStatus::query();
         self.rebuild_layout(cfg, false);
+        self.enter_anim = 1.0;
         if let Some(hi) = hover_idx {
             if hi < self.items.len() {
                 self.mouse_inside = true;
                 self.hovered_item = Some(hi);
                 self.mouse_x = self.items[hi].x + self.items[hi].w * 0.5;
                 self.mouse_y = self.items[hi].y + self.items[hi].h * 0.5;
-                for _ in 0..20 {
+                self.spot_x = self.items[hi].x;
+                self.spot_w = self.items[hi].w;
+                self.spot_alpha = 1.0;
+                self.tip_alpha = 1.0;
+                for _ in 0..24 {
                     self.update_hover_targets(cfg);
                 }
             }
         } else {
             self.mouse_inside = false;
             self.hovered_item = None;
+            self.spot_alpha = 0.0;
+            self.tip_alpha = 0.0;
             for item in &mut self.items {
                 item.hover = 0.0;
+                item.bounce = 0.0;
             }
         }
         self.render(cfg);
@@ -284,8 +320,10 @@ impl DockController {
             if fs {
                 self.hide_windows();
             } else {
+                self.enter_anim = 0.0;
                 self.show_windows();
                 self.render(cfg);
+                self.ensure_anim_timer();
             }
         }
     }
@@ -515,7 +553,7 @@ impl DockController {
             TaskbarStyle::Android => {
                 let nav_sz = 32.0 * s;
                 let fixed_overhead = 28.0 * s
-                    + (nav_sz + 4.0 * s) * 3.0
+                    + (nav_sz + 4.0 * s) * 2.0
                     + 10.0 * s
                     + 32.0 * s
                     + (if cfg.show_status_pill {
@@ -549,7 +587,6 @@ impl DockController {
                 cx += tile_sz + 10.0 * s;
 
                 for (kind, tip) in [
-                    (DockItemKind::AndroidBack, "Back"),
                     (DockItemKind::AndroidHome, "Home (Desktop)"),
                     (DockItemKind::AndroidOverview, "Overview"),
                 ] {
@@ -844,6 +881,10 @@ impl DockController {
         let entries = &self.entries;
         let items = &self.items;
         let status = &self.status;
+        let spot_x = self.spot_x;
+        let spot_w = self.spot_w;
+        let spot_alpha = self.spot_alpha;
+        let tip_alpha = self.tip_alpha;
 
         self.surface.render_with_cached_pill(
             self.win_w,
@@ -856,6 +897,48 @@ impl DockController {
             None,
             |gfx| unsafe {
                 let mut hovered_tip: Option<(f32, f32, &str)> = None;
+
+                // Gliding frosted spotlight behind hovered item
+                if spot_alpha > 0.02 && spot_w > 4.0 {
+                    if style == TaskbarStyle::Mac {
+                        let sa = (spot_alpha * 34.0).round() as u8;
+                        let sy = pill.Y + 8.0 * s;
+                        let sh = pill.Height - 16.0 * s;
+                        fill_round_rect(
+                            gfx,
+                            spot_x - 3.0 * s,
+                            sy,
+                            spot_w + 6.0 * s,
+                            sh,
+                            18.0 * s,
+                            argb(sa, 255, 255, 255),
+                        );
+                    } else {
+                        let sy = pill.Y + 6.0 * s;
+                        let sh = pill.Height - 12.0 * s;
+                        let sa = (spot_alpha * 44.0).round() as u8;
+                        let sb = (spot_alpha * 115.0).round() as u8;
+                        fill_round_rect(
+                            gfx,
+                            spot_x - 5.0 * s,
+                            sy,
+                            spot_w + 10.0 * s,
+                            sh,
+                            14.0 * s,
+                            argb(sa, 255, 255, 255),
+                        );
+                        draw_round_rect(
+                            gfx,
+                            spot_x - 5.0 * s,
+                            sy,
+                            spot_w + 10.0 * s,
+                            sh,
+                            14.0 * s,
+                            argb(sb, 255, 255, 255),
+                            1.0 * s,
+                        );
+                    }
+                }
 
                 for (idx, item) in items.iter().enumerate() {
                     let h = item.hover;
@@ -975,12 +1058,18 @@ impl DockController {
                         }
                         _ => {
                             // Interactive Icon Item
+                            let bounce_lift = if bounce > 0.005 {
+                                let phase = 1.0 - bounce;
+                                (phase * std::f32::consts::PI * 2.5).sin().abs() * bounce * 15.0 * s
+                            } else {
+                                0.0
+                            };
                             let (mag, lift) = match style {
-                                TaskbarStyle::Mac => (h, h * 15.0 * s + bounce * 6.0 * s),
+                                TaskbarStyle::Mac => (h + bounce * 0.06, h * 15.0 * s + bounce_lift),
                                 TaskbarStyle::Android => {
-                                    (h * 0.14, h * 5.0 * s + bounce * 4.0 * s)
+                                    (h * 0.14 + bounce * 0.08, h * 5.0 * s + bounce_lift * 0.65)
                                 }
-                                _ => (h * 0.10, h * 4.0 * s + bounce * 4.0 * s),
+                                _ => (h * 0.10 + bounce * 0.07, h * 4.0 * s + bounce_lift * 0.6),
                             };
                             let draw_sz = item.w * (1.0 + mag);
                             let cx = item.x + item.w * 0.5;
@@ -1040,9 +1129,6 @@ impl DockController {
                                     }
                                     _ => draw_windows_logo_icon(gfx, dx, dy, draw_sz),
                                 },
-                                DockItemKind::AndroidBack => {
-                                    draw_android_nav_icon(gfx, 0, dx, dy, draw_sz)
-                                }
                                 DockItemKind::AndroidHome => {
                                     draw_android_nav_icon(gfx, 1, dx, dy, draw_sz)
                                 }
@@ -1164,62 +1250,100 @@ impl DockController {
                     }
                 }
 
-                // Floating Liquid Glass Tooltip Pill above hovered item
+                // Floating Liquid Glass Tooltip Pill above hovered item (smooth rise + fade)
                 if let Some((cx, tip_bottom, text)) = hovered_tip {
-                    let tfont = GpFontGuard::new(
-                        "Segoe UI Variable Text",
-                        12.0 * s,
-                        true,
-                        STRING_ALIGNMENT_CENTER,
-                        STRING_ALIGNMENT_CENTER,
-                        true,
-                    );
-                    let tw = (measure_text_width(gfx, text, &tfont) + 22.0 * s).clamp(58.0 * s, 260.0 * s);
-                    let th = 26.0 * s;
-                    let tx = (cx - tw * 0.5).clamp(4.0 * s, self.win_w as f32 - tw - 4.0 * s);
-                    let ty = (tip_bottom - th).max(2.0 * s);
+                    let ta = tip_alpha.clamp(0.0, 1.0);
+                    if ta > 0.05 {
+                        let tfont = GpFontGuard::new(
+                            "Segoe UI Variable Text",
+                            12.0 * s,
+                            true,
+                            STRING_ALIGNMENT_CENTER,
+                            STRING_ALIGNMENT_CENTER,
+                            true,
+                        );
+                        let tw = (measure_text_width(gfx, text, &tfont) + 22.0 * s)
+                            .clamp(58.0 * s, 260.0 * s);
+                        let th = 26.0 * s;
+                        let tx = (cx - tw * 0.5).clamp(4.0 * s, self.win_w as f32 - tw - 4.0 * s);
+                        let slide_dy = (1.0 - ta) * 7.0 * s;
+                        let ty = (tip_bottom - th + slide_dy).max(2.0 * s);
 
-                    let tip_rect = RectF {
-                        X: tx,
-                        Y: ty,
-                        Width: tw,
-                        Height: th,
-                    };
-                    let mut bg_brush: *mut GpLineGradient = std::ptr::null_mut();
-                    if (gdip().create_line_brush_rect)(
-                        &tip_rect,
-                        argb(228, 34, 40, 56),
-                        argb(228, 18, 22, 34),
-                        LINEAR_GRADIENT_VERTICAL,
-                        WRAP_MODE_TILE_FLIP_XY,
-                        &mut bg_brush,
-                    ) == 0
-                        && !bg_brush.is_null()
-                    {
-                        if let Some(p) =
-                            crate::glass::create_round_rect_path(tx, ty, tw, th, th * 0.5)
+                        let tip_rect = RectF {
+                            X: tx,
+                            Y: ty,
+                            Width: tw,
+                            Height: th,
+                        };
+                        let bg_a = (ta * 228.0).round() as u8;
+                        let mut bg_brush: *mut GpLineGradient = std::ptr::null_mut();
+                        if (gdip().create_line_brush_rect)(
+                            &tip_rect,
+                            argb(bg_a, 34, 40, 56),
+                            argb(bg_a, 18, 22, 34),
+                            LINEAR_GRADIENT_VERTICAL,
+                            WRAP_MODE_TILE_FLIP_XY,
+                            &mut bg_brush,
+                        ) == 0
+                            && !bg_brush.is_null()
                         {
-                            let _g = GpBrushGuard(bg_brush);
-                            (gdip().fill_path)(gfx, bg_brush, p.0);
+                            if let Some(p) =
+                                crate::glass::create_round_rect_path(tx, ty, tw, th, th * 0.5)
+                            {
+                                let _g = GpBrushGuard(bg_brush);
+                                (gdip().fill_path)(gfx, bg_brush, p.0);
+                            }
                         }
+                        draw_round_rect(
+                            gfx,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            th * 0.5,
+                            argb((ta * 150.0).round() as u8, 255, 255, 255),
+                            1.0 * s,
+                        );
+                        draw_text(
+                            gfx,
+                            text,
+                            &tfont,
+                            tip_rect,
+                            argb((ta * 255.0).round() as u8, 255, 255, 255),
+                        );
                     }
-                    draw_round_rect(
-                        gfx,
-                        tx,
-                        ty,
-                        tw,
-                        th,
-                        th * 0.5,
-                        argb(150, 255, 255, 255),
-                        1.0 * s,
-                    );
-                    draw_text(gfx, text, &tfont, tip_rect, argb(255, 255, 255, 255));
                 }
             },
         );
 
-        self.surface
-            .present_to_layered_window(self.surface_hwnd, self.win_x, self.win_y);
+        let et = self.enter_anim.clamp(0.0, 1.0);
+        if et < 0.999 {
+            let ease = 1.0 - (1.0 - et).powi(3);
+            let dy = ((1.0 - ease) * 24.0 * self.scale).round() as i32;
+            let alpha = (ease * 255.0).round().clamp(16.0, 255.0) as u8;
+            unsafe {
+                let bw = (self.pill_rect.Width.round() as i32 - 4).max(12);
+                let bh = (self.pill_rect.Height.round() as i32 - 4).max(12);
+                SetWindowPos(
+                    self.backdrop_hwnd,
+                    HWND_TOPMOST,
+                    self.win_x + self.pill_rect.X.round() as i32 + 2,
+                    self.win_y + dy + self.pill_rect.Y.round() as i32 + 2,
+                    bw,
+                    bh,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.surface.present_to_layered_window_alpha(
+                self.surface_hwnd,
+                self.win_x,
+                self.win_y + dy,
+                alpha,
+            );
+        } else {
+            self.surface
+                .present_to_layered_window(self.surface_hwnd, self.win_x, self.win_y);
+        }
     }
 
     fn hit_test(&self, px: i32, py: i32) -> Option<usize> {
@@ -1248,10 +1372,35 @@ impl DockController {
 
     fn update_hover_targets(&mut self, cfg: &AppConfig) {
         let max_mag = cfg.magnification;
+        if self.enter_anim < 1.0 {
+            self.enter_anim = (self.enter_anim + 0.11).min(1.0);
+        }
+        if let Some(hi) = self.hovered_item {
+            if let Some(item) = self.items.get(hi) {
+                if !matches!(item.kind, DockItemKind::StatusPill | DockItemKind::Divider) {
+                    if self.spot_alpha < 0.05 {
+                        self.spot_x = item.x;
+                        self.spot_w = item.w;
+                    } else {
+                        self.spot_x = lerp(self.spot_x, item.x, 0.28);
+                        self.spot_w = lerp(self.spot_w, item.w, 0.28);
+                    }
+                    self.spot_alpha = lerp(self.spot_alpha, 1.0, 0.30);
+                } else {
+                    self.spot_alpha = lerp(self.spot_alpha, 0.0, 0.26);
+                }
+                self.tip_alpha = lerp(self.tip_alpha, 1.0, 0.28);
+            }
+        } else {
+            self.spot_alpha = lerp(self.spot_alpha, 0.0, 0.25);
+            self.tip_alpha = lerp(self.tip_alpha, 0.0, 0.32);
+        }
+
         for (idx, item) in self.items.iter_mut().enumerate() {
             if matches!(item.kind, DockItemKind::Divider) {
                 continue;
             }
+            item.bounce *= 0.87;
             if !self.mouse_inside {
                 item.hover = lerp(item.hover, 0.0, 0.28);
                 continue;
@@ -1281,13 +1430,31 @@ impl DockController {
                 }
             };
             item.hover = lerp(item.hover, target, 0.30);
-            item.bounce *= 0.76;
         }
     }
 
     fn any_anim_active(&self, cfg: &AppConfig) -> bool {
-        let s = self.scale;
-        let _ = s;
+        if self.enter_anim < 0.999 {
+            return true;
+        }
+        let target_tip = if self.hovered_item.is_some() { 1.0 } else { 0.0 };
+        if (self.tip_alpha - target_tip).abs() > 0.02 {
+            return true;
+        }
+        let target_spot = match self.hovered_item.and_then(|i| self.items.get(i)) {
+            Some(it) if !matches!(it.kind, DockItemKind::StatusPill | DockItemKind::Divider) => 1.0,
+            _ => 0.0,
+        };
+        if (self.spot_alpha - target_spot).abs() > 0.02 {
+            return true;
+        }
+        if target_spot > 0.5 {
+            if let Some(it) = self.hovered_item.and_then(|i| self.items.get(i)) {
+                if (self.spot_x - it.x).abs() > 0.5 {
+                    return true;
+                }
+            }
+        }
         for (idx, item) in self.items.iter().enumerate() {
             if matches!(item.kind, DockItemKind::Divider) {
                 continue;
@@ -1375,6 +1542,11 @@ impl DockController {
         self.render(cfg);
         if !self.any_anim_active(cfg) {
             // Snap cleanly & sleep at 0% GPU!
+            self.enter_anim = 1.0;
+            self.tip_alpha = if self.hovered_item.is_some() { 1.0 } else { 0.0 };
+            if self.hovered_item.is_none() {
+                self.spot_alpha = 0.0;
+            }
             for (idx, item) in self.items.iter_mut().enumerate() {
                 item.bounce = 0.0;
                 if !self.mouse_inside {
@@ -1387,6 +1559,7 @@ impl DockController {
                     };
                 }
             }
+            self.sync_backdrop_window(cfg);
             self.render(cfg);
             if self.anim_running {
                 unsafe { KillTimer(self.surface_hwnd, TIMER_ANIM) };
@@ -1414,7 +1587,6 @@ impl DockController {
                     unsafe { PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_DRAWER, 0, 0) };
                 }
             }
-            DockItemKind::AndroidBack => send_two_keys(VK_MENU, VK_LEFT),
             DockItemKind::AndroidHome => send_win_combo(VK_D),
             DockItemKind::AndroidOverview | DockItemKind::WinTaskView => send_win_combo(VK_TAB),
             DockItemKind::WinSearch => send_win_combo(VK_S),
@@ -1422,7 +1594,9 @@ impl DockController {
                 if shift {
                     send_win_combo(VK_N);
                 } else {
-                    send_win_combo(VK_A);
+                    unsafe {
+                        PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_CONTROL_PANEL, 0, 0);
+                    }
                 }
             }
             DockItemKind::StudioBtn => unsafe {

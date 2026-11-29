@@ -5,8 +5,8 @@ A lightweight, pure-native Windows 11 taskbar customizer written in Rust (`Win32
 ## Highlights
 
 - **1-Click Style Switching**:
-  - **Mac Style**: Floating centered Liquid Glass dock with Gaussian hover magnification, Launchpad app drawer, active running dots, status capsule, and Recycle Bin.
-  - **Android Style**: Tablet/Desktop-inspired floating glass bar with 9-dot App Drawer, Back / Home / Overview navigation controls, squircle app tiles, active pill underlines, separate Favorites & Recent Running Apps, and status pill.
+  - **Mac Style**: Floating centered Liquid Glass dock with Gaussian hover magnification, elastic click bounce, gliding spotlight, Launchpad app drawer, custom **Mac Control Center** popup (live Volume & Magnification sliders, Wi-Fi/Bluetooth/Focus tiles, Capture, Display, Lock PC), active running dots, and Recycle Bin.
+  - **Android Style**: Tablet/Desktop-inspired floating glass bar with 9-dot App Drawer, Home / Overview navigation controls (clean two-button navigation), squircle app tiles, active pill underlines, separate Favorites and Recent Running Apps, and custom **Android Quick Settings Shade** (live Material You Volume capsule slider, quick setting pill tiles, Dock Size selector, and battery/time header).
   - **Windows Glass**: Full-width floating Liquid Glass taskbar with Windows 11 logo, Search (`Win+S`), Task View (`Win+Tab`), centered apps, and system tray pill.
   - **Native Glass**: Applies translucent acrylic glass styling directly to the native Windows `Shell_TrayWnd` (`TaskbarAl` centered or left).
   - **Stock Windows**: Instantly restores the stock Windows taskbar.

@@ -70,6 +70,8 @@ pub struct DockController {
     mouse_x: f32,
     mouse_y: f32,
     anim_running: bool,
+    hi_res_held: bool,
+    last_anim_secs: f64,
     enter_anim: f32,
     spot_x: f32,
     spot_w: f32,
@@ -83,6 +85,13 @@ pub struct DockController {
     last_cfg_style: TaskbarStyle,
     last_pill_sig: (i32, i32, i32, i32, bool),
     last_shown_rect: (i32, i32, i32, i32),
+    last_bd_offset: i32,
+}
+
+impl Drop for DockController {
+    fn drop(&mut self) {
+        self.stop_anim_timer();
+    }
 }
 
 impl DockController {
@@ -107,6 +116,8 @@ impl DockController {
             mouse_x: -1.0,
             mouse_y: -1.0,
             anim_running: false,
+            hi_res_held: false,
+            last_anim_secs: 0.0,
             enter_anim: 1.0,
             spot_x: 0.0,
             spot_w: 0.0,
@@ -116,10 +127,11 @@ impl DockController {
             auto_hide_progress: 0.0,
             last_leave_ms: 0,
             visible: false,
-            status: SystemStatus::query(),
+            status: SystemStatus::query_fast(),
             last_cfg_style: TaskbarStyle::Stock,
             last_pill_sig: (0, 0, 0, 0, false),
             last_shown_rect: (0, 0, 0, 0),
+            last_bd_offset: 0,
         });
 
         unsafe {
@@ -217,6 +229,7 @@ impl DockController {
 
     /// Returns screen-space rectangle of the Dock icon belonging to `target_hwnd`
     /// so Mac Genie/Scale minimize & restore animations aim straight into the icon!
+    #[allow(dead_code)]
     pub fn icon_screen_rect_for_hwnd(&self, target_hwnd: HWND) -> Option<RECT> {
         for item in &self.items {
             if let DockItemKind::App(eidx) = item.kind {
@@ -337,7 +350,7 @@ impl DockController {
                 self.spot_alpha = 1.0;
                 self.tip_alpha = 1.0;
                 for _ in 0..24 {
-                    self.update_hover_targets(cfg);
+                    self.update_hover_targets(cfg, 0.02);
                 }
             }
         } else {
@@ -355,10 +368,7 @@ impl DockController {
     }
 
     pub fn hide_windows(&mut self) {
-        if self.anim_running {
-            unsafe { KillTimer(self.surface_hwnd, TIMER_ANIM) };
-            self.anim_running = false;
-        }
+        self.stop_anim_timer();
         self.visible = false;
         crate::system_hw::release_reserved_work_area();
         unsafe {
@@ -371,7 +381,7 @@ impl DockController {
         if !cfg.style.is_custom_dock() || !self.visible {
             return;
         }
-        let next = SystemStatus::query();
+        let next = SystemStatus::query_fast();
         if next != self.status {
             self.status = next;
             self.render(cfg);
@@ -465,7 +475,7 @@ impl DockController {
         enforce_native_taskbar_hidden_if_needed();
         let live = enumerate_live_windows();
         self.entries = build_dock_entries(&cfg.pinned_apps, &live, icons);
-        self.status = SystemStatus::query();
+        self.status = SystemStatus::query_fast();
         self.rebuild_layout(cfg, force_layout);
 
         if cfg.auto_hide_fullscreen
@@ -560,7 +570,7 @@ impl DockController {
 
         match cfg.style {
             TaskbarStyle::Mac => {
-                let fixed_overhead = 28.0 * s
+                let fixed_overhead = 40.0 * s
                     + 28.0 * s
                     + (if cfg.show_status_pill {
                         status_w + 10.0 * s
@@ -574,7 +584,7 @@ impl DockController {
                 let fit = (avail_for_icons / (count as f32 * raw_slot)).min(1.0);
                 let icon_sz = (icon_sz * fit).max(24.0 * s);
                 let slot = icon_sz + 14.0 * s * fit;
-                let mut cx = side_pad + 14.0 * s;
+                let mut cx = side_pad + 20.0 * s;
                 let item_y = top_headroom + (bar_h - icon_sz) * 0.5 - 1.5 * s;
 
                 items.push(LayoutItem {
@@ -656,7 +666,7 @@ impl DockController {
                     hover: 0.0,
                     bounce: 0.0,
                 });
-                cx += icon_sz + 14.0 * s;
+                cx += icon_sz + 20.0 * s;
 
                 let pill_w = (cx - side_pad).min(mon_w - 24.0 * s);
                 self.pill_rect = RectF {
@@ -943,7 +953,8 @@ impl DockController {
         }
     }
 
-    fn sync_backdrop_window(&self, cfg: &AppConfig) {
+    fn sync_backdrop_window(&mut self, cfg: &AppConfig) {
+        self.last_bd_offset = 0;
         let bw = (self.pill_rect.Width.round() as i32 - 6).max(12);
         let bh = (self.pill_rect.Height.round() as i32 - 6).max(12);
         let r = (self.pill_radius - 2.5 * self.scale).round().max(4.0) as i32;
@@ -987,31 +998,33 @@ impl DockController {
         let spot_alpha = self.spot_alpha;
         let tip_alpha = self.tip_alpha;
 
-        // Compute horizontal wave push for Mac style so magnified neighbors push apart smoothly
+        // Compute gentle horizontal wave push for Mac style inside static pill padding
+        // so neighboring icons part cleanly WITHOUT mutating the backdrop/glass pill size.
         let n = items.len();
         let mut pushes = vec![0.0f32; n];
-        let mut total_wave_expand = 0.0f32;
         if style == TaskbarStyle::Mac {
             let mut extras = vec![0.0f32; n];
             for (i, it) in items.iter().enumerate() {
                 if !matches!(it.kind, DockItemKind::Divider | DockItemKind::StatusPill) {
-                    extras[i] = it.w * it.hover * 1.35;
+                    extras[i] = it.w * it.hover * 0.42;
                 }
             }
-            total_wave_expand = extras.iter().sum::<f32>().min(52.0 * s);
+            let raw_sum = extras.iter().sum::<f32>();
+            let max_budget = 22.0 * s;
+            let scale_push = if raw_sum > max_budget && raw_sum > 0.01 {
+                max_budget / raw_sum
+            } else {
+                1.0
+            };
+            let clamped_sum = raw_sum * scale_push;
             let mut cum = 0.0f32;
             for i in 0..n {
-                pushes[i] = cum + extras[i] * 0.5 - total_wave_expand * 0.5;
-                cum += extras[i];
+                let ex = extras[i] * scale_push;
+                pushes[i] = cum + ex * 0.5 - clamped_sum * 0.5;
+                cum += ex;
             }
         }
-        let half_exp = total_wave_expand * 0.5;
-        let pill = RectF {
-            X: (base_pill.X - half_exp).max(4.0 * s),
-            Y: base_pill.Y,
-            Width: (base_pill.Width + total_wave_expand).min(self.win_w as f32 - 8.0 * s),
-            Height: base_pill.Height,
-        };
+        let pill = base_pill;
 
         self.surface.render_with_cached_pill_q(
             self.win_w,
@@ -1448,23 +1461,21 @@ impl DockController {
         let hide_a = (1.0 - hide_p * 0.92).clamp(0.0, 1.0);
         let alpha = ((enter_a * hide_a) * 255.0).round().clamp(0.0, 255.0) as u8;
 
-        if dy != 0 || alpha < 255 {
+        if dy != self.last_bd_offset {
             unsafe {
-                let bw = (pill.Width.round() as i32 - 6).max(12);
-                let bh = (pill.Height.round() as i32 - 6).max(12);
-                let r = (self.pill_radius - 2.5 * self.scale).round().max(4.0) as i32;
-                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, r * 2, r * 2);
-                SetWindowRgn(self.backdrop_hwnd, rgn, TRUE);
                 SetWindowPos(
                     self.backdrop_hwnd,
                     HWND_TOPMOST,
                     self.win_x + pill.X.round() as i32 + 3,
                     self.win_y + dy + pill.Y.round() as i32 + 3,
-                    bw,
-                    bh,
-                    SWP_NOACTIVATE,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE,
                 );
             }
+            self.last_bd_offset = dy;
+        }
+        if dy != 0 || alpha < 255 {
             self.surface.present_to_layered_window_alpha(
                 self.surface_hwnd,
                 self.win_x,
@@ -1472,24 +1483,6 @@ impl DockController {
                 alpha,
             );
         } else {
-            if style == TaskbarStyle::Mac && total_wave_expand.abs() > 0.5 {
-                unsafe {
-                    let bw = (pill.Width.round() as i32 - 6).max(12);
-                    let bh = (pill.Height.round() as i32 - 6).max(12);
-                    let r = (self.pill_radius - 2.5 * self.scale).round().max(4.0) as i32;
-                    let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, r * 2, r * 2);
-                    SetWindowRgn(self.backdrop_hwnd, rgn, TRUE);
-                    SetWindowPos(
-                        self.backdrop_hwnd,
-                        HWND_TOPMOST,
-                        self.win_x + pill.X.round() as i32 + 3,
-                        self.win_y + pill.Y.round() as i32 + 3,
-                        bw,
-                        bh,
-                        SWP_NOACTIVATE,
-                    );
-                }
-            }
             self.surface
                 .present_to_layered_window(self.surface_hwnd, self.win_x, self.win_y);
         }
@@ -1519,10 +1512,10 @@ impl DockController {
         None
     }
 
-    fn update_hover_targets(&mut self, cfg: &AppConfig) {
+    fn update_hover_targets(&mut self, cfg: &AppConfig, dt: f32) {
         let max_mag = cfg.magnification;
         if self.enter_anim < 1.0 {
-            self.enter_anim = (self.enter_anim + 0.11).min(1.0);
+            self.enter_anim = (self.enter_anim + dt / 0.20).min(1.0);
         }
         if let Some(hi) = self.hovered_item {
             if let Some(item) = self.items.get(hi) {
@@ -1531,27 +1524,28 @@ impl DockController {
                         self.spot_x = item.x;
                         self.spot_w = item.w;
                     } else {
-                        self.spot_x = lerp(self.spot_x, item.x, 0.28);
-                        self.spot_w = lerp(self.spot_w, item.w, 0.28);
+                        self.spot_x = damp(self.spot_x, item.x, 22.0, dt);
+                        self.spot_w = damp(self.spot_w, item.w, 22.0, dt);
                     }
-                    self.spot_alpha = lerp(self.spot_alpha, 1.0, 0.30);
+                    self.spot_alpha = damp(self.spot_alpha, 1.0, 22.0, dt);
                 } else {
-                    self.spot_alpha = lerp(self.spot_alpha, 0.0, 0.26);
+                    self.spot_alpha = damp(self.spot_alpha, 0.0, 18.0, dt);
                 }
-                self.tip_alpha = lerp(self.tip_alpha, 1.0, 0.28);
+                self.tip_alpha = damp(self.tip_alpha, 1.0, 20.0, dt);
             }
         } else {
-            self.spot_alpha = lerp(self.spot_alpha, 0.0, 0.25);
-            self.tip_alpha = lerp(self.tip_alpha, 0.0, 0.32);
+            self.spot_alpha = damp(self.spot_alpha, 0.0, 18.0, dt);
+            self.tip_alpha = damp(self.tip_alpha, 0.0, 22.0, dt);
         }
 
+        let bounce_decay = (-8.5 * dt).exp();
         for (idx, item) in self.items.iter_mut().enumerate() {
             if matches!(item.kind, DockItemKind::Divider) {
                 continue;
             }
-            item.bounce *= 0.87;
+            item.bounce *= bounce_decay;
             if !self.mouse_inside {
-                item.hover = lerp(item.hover, 0.0, 0.28);
+                item.hover = damp(item.hover, 0.0, 20.0, dt);
                 continue;
             }
             let target = match cfg.style {
@@ -1578,7 +1572,7 @@ impl DockController {
                     }
                 }
             };
-            item.hover = lerp(item.hover, target, 0.30);
+            item.hover = damp(item.hover, target, 24.0, dt);
         }
     }
 
@@ -1661,9 +1655,25 @@ impl DockController {
     fn ensure_anim_timer(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
-            unsafe {
-                SetTimer(self.surface_hwnd, TIMER_ANIM, 16, std::ptr::null());
+            self.last_anim_secs = qpc_now_secs();
+            if !self.hi_res_held {
+                acquire_high_res_timer();
+                self.hi_res_held = true;
             }
+            unsafe {
+                SetTimer(self.surface_hwnd, TIMER_ANIM, 8, std::ptr::null());
+            }
+        }
+    }
+
+    fn stop_anim_timer(&mut self) {
+        if self.anim_running && !self.surface_hwnd.is_null() {
+            unsafe { KillTimer(self.surface_hwnd, TIMER_ANIM) };
+            self.anim_running = false;
+        }
+        if self.hi_res_held {
+            release_high_res_timer();
+            self.hi_res_held = false;
         }
     }
 
@@ -1683,9 +1693,14 @@ impl DockController {
         self.mouse_x = px as f32;
         self.mouse_y = py as f32;
         let hit = self.hit_test(px, py);
-        if hit != self.hovered_item || cfg.style == TaskbarStyle::Mac {
-            self.hovered_item = hit;
-            self.update_hover_targets(cfg);
+        let hit_changed = hit != self.hovered_item;
+        self.hovered_item = hit;
+        if self.anim_running {
+            // High-res timer drives every animation frame cleanly without 1000Hz mouse redraw storms.
+            return;
+        }
+        if hit_changed || cfg.style == TaskbarStyle::Mac {
+            self.update_hover_targets(cfg, 0.016);
             self.render(cfg);
             if self.any_anim_active(cfg) {
                 self.ensure_anim_timer();
@@ -1697,7 +1712,10 @@ impl DockController {
         self.mouse_inside = false;
         self.hovered_item = None;
         self.last_leave_ms = unsafe { GetTickCount64() };
-        self.update_hover_targets(cfg);
+        if self.anim_running {
+            return;
+        }
+        self.update_hover_targets(cfg, 0.016);
         self.render(cfg);
         if self.any_anim_active(cfg) {
             self.ensure_anim_timer();
@@ -1705,6 +1723,14 @@ impl DockController {
     }
 
     pub fn handle_anim_tick(&mut self, cfg: &AppConfig) {
+        let now_s = qpc_now_secs();
+        let dt = if self.last_anim_secs > 0.0 {
+            (now_s - self.last_anim_secs).clamp(0.002, 0.045) as f32
+        } else {
+            0.016
+        };
+        self.last_anim_secs = now_s;
+
         if cfg.auto_hide_always {
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt) };
@@ -1720,11 +1746,11 @@ impl DockController {
             } else {
                 1.0
             };
-            self.auto_hide_progress = lerp(self.auto_hide_progress, target_hide, 0.22);
+            self.auto_hide_progress = damp(self.auto_hide_progress, target_hide, 15.0, dt);
         } else {
-            self.auto_hide_progress = lerp(self.auto_hide_progress, 0.0, 0.26);
+            self.auto_hide_progress = damp(self.auto_hide_progress, 0.0, 18.0, dt);
         }
-        self.update_hover_targets(cfg);
+        self.update_hover_targets(cfg, dt);
         self.render(cfg);
         if !self.any_anim_active(cfg) {
             // Snap cleanly & sleep at 0% GPU!
@@ -1753,10 +1779,7 @@ impl DockController {
             }
             self.sync_backdrop_window(cfg);
             self.render(cfg);
-            if self.anim_running {
-                unsafe { KillTimer(self.surface_hwnd, TIMER_ANIM) };
-                self.anim_running = false;
-            }
+            self.stop_anim_timer();
         }
     }
 
@@ -1990,8 +2013,9 @@ impl DockController {
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+fn damp(cur: f32, target: f32, lambda: f32, dt: f32) -> f32 {
+    let factor = 1.0 - (-lambda * dt.max(0.0005)).exp();
+    cur + (target - cur) * factor
 }
 
 unsafe extern "system" fn backdrop_wnd_proc(

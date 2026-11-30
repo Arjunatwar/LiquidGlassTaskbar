@@ -1,7 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub type HWND = *mut c_void;
@@ -687,6 +687,8 @@ extern "system" {
         Add: BOOL,
     ) -> BOOL;
     pub fn GetTickCount64() -> u64;
+    pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> BOOL;
+    pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -1039,6 +1041,8 @@ pub struct DwmApi {
     pub sh_prop_store_win:
         Option<unsafe extern "system" fn(HWND, *const GUID, *mut *mut c_void) -> HRESULT>,
     inet_connected: Option<unsafe extern "system" fn(*mut u32, u32) -> BOOL>,
+    time_begin_period: Option<unsafe extern "system" fn(u32) -> u32>,
+    time_end_period: Option<unsafe extern "system" fn(u32) -> u32>,
 }
 
 unsafe impl Send for DwmApi {}
@@ -1069,8 +1073,60 @@ pub fn dyn_api() -> &'static DwmApi {
                 .map(|p| std::mem::transmute(p)),
             inet_connected: load_proc("wininet.dll", "InternetGetConnectedState")
                 .map(|p| std::mem::transmute(p)),
+            time_begin_period: load_proc("winmm.dll", "timeBeginPeriod")
+                .map(|p| std::mem::transmute(p)),
+            time_end_period: load_proc("winmm.dll", "timeEndPeriod")
+                .map(|p| std::mem::transmute(p)),
         }
     })
+}
+
+static HIGH_RES_ANIM_REFS: AtomicU32 = AtomicU32::new(0);
+
+/// Acquires 1ms OS timer precision while any UI/window animation is running (0% impact when idle).
+pub fn acquire_high_res_timer() {
+    if HIGH_RES_ANIM_REFS.fetch_add(1, Ordering::SeqCst) == 0 {
+        unsafe {
+            if let Some(f) = dyn_api().time_begin_period {
+                f(1);
+            }
+        }
+    }
+}
+
+pub fn release_high_res_timer() {
+    let prev = HIGH_RES_ANIM_REFS.load(Ordering::SeqCst);
+    if prev == 0 {
+        return;
+    }
+    if HIGH_RES_ANIM_REFS.fetch_sub(1, Ordering::SeqCst) == 1 {
+        unsafe {
+            if let Some(f) = dyn_api().time_end_period {
+                f(1);
+            }
+        }
+    }
+}
+
+/// High-resolution monotonic timestamp in seconds using QueryPerformanceCounter.
+pub fn qpc_now_secs() -> f64 {
+    static QPC_FREQ: OnceLock<f64> = OnceLock::new();
+    let freq = *QPC_FREQ.get_or_init(|| unsafe {
+        let mut f = 0i64;
+        if QueryPerformanceFrequency(&mut f) != 0 && f > 0 {
+            f as f64
+        } else {
+            1000.0
+        }
+    });
+    unsafe {
+        let mut c = 0i64;
+        if QueryPerformanceCounter(&mut c) != 0 {
+            c as f64 / freq
+        } else {
+            GetTickCount64() as f64 * 0.001
+        }
+    }
 }
 
 pub fn enable_dpi_awareness() {

@@ -967,14 +967,7 @@ pub unsafe fn draw_app_icon(
     }
     if let Some(bmp) = icon {
         if !bmp.gp_bitmap.is_null() {
-            // Gentle squircle clip keeps circular icons untouched while softening legacy square .ico edges
-            if let Some(clip) = create_round_rect_path(x, y, size, size, size * 0.16) {
-                (gdip().set_clip_path)(gfx, clip.0, COMBINE_MODE_REPLACE);
-                (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
-                (gdip().reset_clip)(gfx);
-            } else {
-                (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
-            }
+            (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
             return;
         }
     }

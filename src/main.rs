@@ -82,9 +82,6 @@ unsafe extern "system" fn win_event_proc(
             }
         }
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() {
-        return;
-    }
     let ctrl = CTRL_HWND_RAW.load(Ordering::Relaxed) as HWND;
     if !ctrl.is_null() {
         PostMessageW(ctrl, WM_APP_WINEVENT_DIRTY, event as usize, hwnd as isize);
@@ -426,6 +423,7 @@ fn main() {
         state_ref
             .anim
             .update_tracked_windows(&state_ref.dock.live_hwnds());
+        apps::refresh_hw_summary_async(ctrl_hwnd);
 
         let hook_fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -448,15 +446,6 @@ fn main() {
         let hook_obj = SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_HIDE,
-            std::ptr::null_mut(),
-            win_event_proc,
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        let hook_loc = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
             std::ptr::null_mut(),
             win_event_proc,
             0,
@@ -486,9 +475,6 @@ fn main() {
         if !hook_obj.is_null() {
             UnhookWinEvent(hook_obj);
         }
-        if !hook_loc.is_null() {
-            UnhookWinEvent(hook_loc);
-        }
         restore_stock_taskbar();
         if !hmutex.is_null() {
             CloseHandle(hmutex);
@@ -514,22 +500,9 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_WINEVENT_DIRTY => {
             let ev = wparam as u32;
             let thwnd = lparam as HWND;
-            if ev == EVENT_OBJECT_LOCATIONCHANGE {
-                if !thwnd.is_null() && st.cfg.window_anim != WindowAnimStyle::Off {
-                    let ico = st.dock.icon_screen_rect_for_hwnd(thwnd);
-                    st.anim
-                        .on_external_win_event(ev, thwnd, ico, st.cfg.window_anim);
-                }
-                return 0;
-            }
             if !thwnd.is_null() {
                 if ev == EVENT_SYSTEM_FOREGROUND {
                     st.anim.refresh_foreground_snapshot(thwnd);
-                } else if ev == EVENT_SYSTEM_MINIMIZESTART {
-                    let ico = st.dock.icon_screen_rect_for_hwnd(thwnd);
-                    st.anim
-                        .on_external_win_event(ev, thwnd, ico, st.cfg.window_anim);
-                    st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
                 } else if ev == EVENT_SYSTEM_MINIMIZEEND {
                     st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
                 }
@@ -573,6 +546,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
             } else if wparam == TIMER_STATUS_SYNC {
                 st.dock.check_fullscreen_state(&st.cfg);
                 st.dock.refresh_status_if_changed(&st.cfg);
+                apps::refresh_hw_summary_async(hwnd);
             } else if wparam == TIMER_AUTO_HIDE_EDGE {
                 let popup_open = st.control_panel.is_visible();
                 st.dock.poll_auto_hide_edge(&st.cfg, popup_open);

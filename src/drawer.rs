@@ -32,11 +32,26 @@ pub struct AppDrawer {
     pad: f32,
     open_anim: f32,
     anim_running: bool,
+    hi_res_held: bool,
+    last_anim_secs: f64,
     material: GlassMaterial,
     quality: GlassQuality,
     style: TaskbarStyle,
     notify_hwnd: HWND,
     pinned_ids: Vec<String>,
+}
+
+impl Drop for AppDrawer {
+    fn drop(&mut self) {
+        if self.anim_running && !self.surface_hwnd.is_null() {
+            unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
+            self.anim_running = false;
+        }
+        if self.hi_res_held {
+            release_high_res_timer();
+            self.hi_res_held = false;
+        }
+    }
 }
 
 impl AppDrawer {
@@ -59,6 +74,8 @@ impl AppDrawer {
             pad: 16.0,
             open_anim: 1.0,
             anim_running: false,
+            hi_res_held: false,
+            last_anim_secs: 0.0,
             material: GlassMaterial::Crystal,
             quality: GlassQuality::High,
             style: TaskbarStyle::Android,
@@ -154,6 +171,10 @@ impl AppDrawer {
             unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
             self.anim_running = false;
         }
+        if self.hi_res_held {
+            release_high_res_timer();
+            self.hi_res_held = false;
+        }
         unsafe {
             ShowWindow(self.surface_hwnd, SW_HIDE);
             ShowWindow(self.backdrop_hwnd, SW_HIDE);
@@ -218,7 +239,12 @@ impl AppDrawer {
         }
         if !self.anim_running {
             self.anim_running = true;
-            unsafe { SetTimer(self.surface_hwnd, TIMER_DRAWER_ANIM, 16, std::ptr::null()) };
+            self.last_anim_secs = qpc_now_secs();
+            if !self.hi_res_held {
+                acquire_high_res_timer();
+                self.hi_res_held = true;
+            }
+            unsafe { SetTimer(self.surface_hwnd, TIMER_DRAWER_ANIM, 8, std::ptr::null()) };
         }
     }
 
@@ -228,13 +254,32 @@ impl AppDrawer {
                 unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
                 self.anim_running = false;
             }
+            if self.hi_res_held {
+                release_high_res_timer();
+                self.hi_res_held = false;
+            }
             return;
         }
-        self.open_anim = (self.open_anim + 0.14).min(1.0);
+        let now_s = qpc_now_secs();
+        let dt = if self.last_anim_secs > 0.0 {
+            (now_s - self.last_anim_secs).clamp(0.002, 0.045) as f32
+        } else {
+            0.016
+        };
+        self.last_anim_secs = now_s;
+        self.open_anim = (self.open_anim + dt / 0.17).min(1.0);
         self.present_animated();
-        if self.open_anim >= 1.0 && self.anim_running {
-            unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
-            self.anim_running = false;
+        if self.open_anim >= 1.0 {
+            self.open_anim = 1.0;
+            self.present_animated();
+            if self.anim_running {
+                unsafe { KillTimer(self.surface_hwnd, TIMER_DRAWER_ANIM) };
+                self.anim_running = false;
+            }
+            if self.hi_res_held {
+                release_high_res_timer();
+                self.hi_res_held = false;
+            }
         }
     }
 
@@ -243,17 +288,15 @@ impl AppDrawer {
         let ease = 1.0 - (1.0 - t).powi(3);
         let dy = ((1.0 - ease) * 20.0 * self.scale).round() as i32;
         let alpha = (ease * 255.0).round().clamp(12.0, 255.0) as u8;
-        let pw = self.win_w - (self.pad * 2.0).round() as i32;
-        let ph = self.win_h - (self.pad * 2.0).round() as i32;
         unsafe {
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
                 self.win_x + self.pad as i32 + 3,
                 self.win_y + dy + self.pad as i32 + 3,
-                (pw - 6).max(10),
-                (ph - 6).max(10),
-                SWP_NOACTIVATE,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE,
             );
         }
         self.surface.present_to_layered_window_alpha(

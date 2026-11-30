@@ -3,7 +3,8 @@ use crate::win32::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[allow(dead_code)]
 pub struct IconBitmap {
@@ -71,6 +72,9 @@ impl IconBitmap {
         }
 
         let row_bytes = (w * 4) as usize;
+        let rad = (w.min(h) as f32 * 0.16).max(2.0);
+        let fw = w as f32;
+        let fh = h as f32;
         for y in 0..h as usize {
             let src = &pixels[y * row_bytes..(y + 1) * row_bytes];
             let dst = std::slice::from_raw_parts_mut(
@@ -78,6 +82,38 @@ impl IconBitmap {
                 row_bytes,
             );
             dst.copy_from_slice(src);
+            // Soften legacy opaque square icon corners once on load (zero per-frame clip overhead)
+            let fy = y as f32 + 0.5;
+            let dy_c = if fy < rad {
+                rad - fy
+            } else if fy > fh - rad {
+                fy - (fh - rad)
+            } else {
+                0.0
+            };
+            if dy_c > 0.0 {
+                for x in 0..w as usize {
+                    let fx = x as f32 + 0.5;
+                    let dx_c = if fx < rad {
+                        rad - fx
+                    } else if fx > fw - rad {
+                        fx - (fw - rad)
+                    } else {
+                        0.0
+                    };
+                    if dx_c > 0.0 {
+                        let dist = (dx_c * dx_c + dy_c * dy_c).sqrt() - rad;
+                        if dist > -0.75 {
+                            let cov = ((0.75 - dist) / 1.5).clamp(0.0, 1.0);
+                            let idx = x * 4;
+                            dst[idx] = ((dst[idx] as f32) * cov).round() as u8;
+                            dst[idx + 1] = ((dst[idx + 1] as f32) * cov).round() as u8;
+                            dst[idx + 2] = ((dst[idx + 2] as f32) * cov).round() as u8;
+                            dst[idx + 3] = ((dst[idx + 3] as f32) * cov).round() as u8;
+                        }
+                    }
+                }
+            }
         }
         (gdip().bitmap_unlock_bits)(bmp, &mut bd);
 
@@ -295,8 +331,93 @@ pub struct SystemStatus {
     pub bt_connected_name: String,
 }
 
+#[derive(Clone, Default)]
+struct CachedHwSummary {
+    initialized: bool,
+    brightness_pct: Option<u32>,
+    wifi_on: bool,
+    wifi_ssid: String,
+    wifi_signal: u32,
+    bt_on: bool,
+    bt_connected_name: String,
+}
+
+static HW_SUMMARY_CACHE: OnceLock<Mutex<CachedHwSummary>> = OnceLock::new();
+static HW_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn hw_summary_lock() -> &'static Mutex<CachedHwSummary> {
+    HW_SUMMARY_CACHE.get_or_init(|| Mutex::new(CachedHwSummary::default()))
+}
+
+fn query_hw_summary_sync() -> CachedHwSummary {
+    let brightness_pct = crate::system_hw::read_display_brightness();
+    let winfo = crate::system_hw::query_wifi_details(false);
+    let binfo = crate::system_hw::query_bluetooth_status();
+    let bt_connected_name = binfo
+        .devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| d.name.clone())
+        .unwrap_or_default();
+    let summary = CachedHwSummary {
+        initialized: true,
+        brightness_pct,
+        wifi_on: winfo.radio_on,
+        wifi_ssid: winfo.connected_ssid,
+        wifi_signal: winfo.signal_pct,
+        bt_on: binfo.present && binfo.radio_on,
+        bt_connected_name,
+    };
+    if let Ok(mut g) = hw_summary_lock().lock() {
+        *g = summary.clone();
+    }
+    summary
+}
+
+/// Refreshes slow WMI Brightness, WLAN, and Bluetooth status off the main UI thread
+/// so dock and panel animations never hitch.
+pub fn refresh_hw_summary_async(notify_hwnd: HWND) {
+    if HW_REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hwnd_raw = notify_hwnd as usize;
+    std::thread::spawn(move || {
+        unsafe {
+            CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        }
+        let _ = query_hw_summary_sync();
+        crate::system_hw::shutdown_hardware_com();
+        unsafe {
+            CoUninitialize();
+        }
+        HW_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        let hw = hwnd_raw as HWND;
+        if !hw.is_null() {
+            unsafe { PostMessageW(hw, crate::system_hw::WM_APP_HW_REFRESH, 0, 0) };
+        }
+    });
+}
+
 impl SystemStatus {
+    /// Non-blocking status snapshot (<0.5ms) using background-cached hardware state.
+    pub fn query_fast() -> Self {
+        let cached = hw_summary_lock()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if cached.initialized {
+            Self::build_with_hw(cached)
+        } else {
+            Self::query()
+        }
+    }
+
     pub fn query() -> Self {
+        let hw = query_hw_summary_sync();
+        Self::build_with_hw(hw)
+    }
+
+    fn build_with_hw(hw: CachedHwSummary) -> Self {
         unsafe {
             let mut st = SYSTEMTIME::default();
             GetLocalTime(&mut st);
@@ -324,15 +445,6 @@ impl SystemStatus {
 
             let (volume_pct, muted) = read_master_volume();
             let online = is_internet_connected();
-            let brightness_pct = crate::system_hw::read_display_brightness();
-            let winfo = crate::system_hw::query_wifi_details(false);
-            let binfo = crate::system_hw::query_bluetooth_status();
-            let bt_connected_name = binfo
-                .devices
-                .iter()
-                .find(|d| d.connected)
-                .map(|d| d.name.clone())
-                .unwrap_or_default();
 
             Self {
                 time_str,
@@ -342,12 +454,12 @@ impl SystemStatus {
                 volume_pct,
                 muted,
                 online,
-                brightness_pct,
-                wifi_on: winfo.radio_on,
-                wifi_ssid: winfo.connected_ssid,
-                wifi_signal: winfo.signal_pct,
-                bt_on: binfo.present && binfo.radio_on,
-                bt_connected_name,
+                brightness_pct: hw.brightness_pct,
+                wifi_on: hw.wifi_on,
+                wifi_ssid: hw.wifi_ssid,
+                wifi_signal: hw.wifi_signal,
+                bt_on: hw.bt_on,
+                bt_connected_name: hw.bt_connected_name,
             }
         }
     }

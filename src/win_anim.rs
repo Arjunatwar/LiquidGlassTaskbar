@@ -34,7 +34,7 @@ struct ActiveAnim {
     dst_rect: RECT,
     snap: Option<WindowSnapshot>,
     t: f32,
-    last_tick_ms: u64,
+    last_tick_secs: f64,
     duration_ms: f32,
 }
 
@@ -47,8 +47,11 @@ pub struct WindowAnimator {
     bits: *mut u8,
     dib_w: i32,
     dib_h: i32,
+    dib_ox: i32,
+    dib_oy: i32,
     mon_rect: RECT,
     timer_running: bool,
+    hi_res_held: bool,
     visible: bool,
     active: Option<ActiveAnim>,
     snapshots: HashMap<isize, WindowSnapshot>,
@@ -89,8 +92,11 @@ impl WindowAnimator {
             bits: std::ptr::null_mut(),
             dib_w: 0,
             dib_h: 0,
+            dib_ox: mon_rect.left,
+            dib_oy: mon_rect.top,
             mon_rect,
             timer_running: false,
+            hi_res_held: false,
             visible: false,
             active: None,
             snapshots: HashMap::new(),
@@ -203,6 +209,10 @@ impl WindowAnimator {
             unsafe { KillTimer(self.hwnd, TIMER_WIN_ANIM) };
             self.timer_running = false;
         }
+        if self.hi_res_held {
+            release_high_res_timer();
+            self.hi_res_held = false;
+        }
         if self.visible {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             self.visible = false;
@@ -210,8 +220,7 @@ impl WindowAnimator {
     }
 
     pub fn update_tracked_windows(&mut self, live_hwnds: &[HWND]) {
-        // Record snapshots/rects of live visible non-minimized windows for instant animation
-        let fg = unsafe { GetForegroundWindow() };
+        // Track window bounds cheaply (<0.1ms); avoid heavy synchronous PrintWindow stalls here.
         self.tracked_states.retain(|k, _| unsafe { IsWindow(*k as HWND) } != 0);
         for &hw in live_hwnds {
             if unsafe { IsIconic(hw) } != 0 || unsafe { IsWindowVisible(hw) } == 0 {
@@ -220,14 +229,6 @@ impl WindowAnimator {
             if let Some(r) = dwm_extended_frame_bounds(hw) {
                 let zoomed = unsafe { IsZoomed(hw) != 0 };
                 self.tracked_states.insert(hw as isize, (zoomed, r));
-                if hw == fg && !self.snapshots.contains_key(&(hw as isize)) {
-                    // Lazy capture of active foreground window only if small cache
-                    if self.snapshots.len() < 16 {
-                        if let Some(snap) = capture_window_snapshot(hw) {
-                            self.snapshots.insert(hw as isize, snap);
-                        }
-                    }
-                }
             }
         }
         if self.snapshots.len() > 24 {
@@ -288,11 +289,11 @@ impl WindowAnimator {
             dst_rect: icon_rect,
             snap,
             t: 0.0,
-            last_tick_ms: unsafe { GetTickCount64() },
+            last_tick_secs: qpc_now_secs(),
             duration_ms: if mode == ActiveAnimMode::MinimizeGenie {
-                310.0
+                260.0
             } else {
-                245.0
+                205.0
             },
         });
     }
@@ -344,11 +345,11 @@ impl WindowAnimator {
             dst_rect,
             snap,
             t: 0.0,
-            last_tick_ms: unsafe { GetTickCount64() },
+            last_tick_secs: qpc_now_secs(),
             duration_ms: if mode == ActiveAnimMode::RestoreGenie {
-                290.0
+                250.0
             } else {
-                235.0
+                200.0
             },
         });
     }
@@ -404,8 +405,8 @@ impl WindowAnimator {
                 dst_rect: to_rect,
                 snap,
                 t: 0.0,
-                last_tick_ms: unsafe { GetTickCount64() },
-                duration_ms: 230.0,
+                last_tick_secs: qpc_now_secs(),
+                duration_ms: 195.0,
             });
         } else {
             set_dwm_transitions_disabled(hwnd, false);
@@ -414,6 +415,7 @@ impl WindowAnimator {
     }
 
     /// Handles external WinEvent minimize/maximize events triggered by native titlebar buttons.
+    #[allow(dead_code)]
     pub fn on_external_win_event(
         &mut self,
         event: u32,
@@ -458,8 +460,8 @@ impl WindowAnimator {
                     dst_rect: target_icon,
                     snap,
                     t: 0.0,
-                    last_tick_ms: unsafe { GetTickCount64() },
-                    duration_ms: 260.0,
+                    last_tick_secs: qpc_now_secs(),
+                    duration_ms: 230.0,
                 });
             }
             EVENT_OBJECT_LOCATIONCHANGE => {
@@ -488,8 +490,8 @@ impl WindowAnimator {
                             dst_rect: now_rect,
                             snap,
                             t: 0.0,
-                            last_tick_ms: unsafe { GetTickCount64() },
-                            duration_ms: 210.0,
+                            last_tick_secs: qpc_now_secs(),
+                            duration_ms: 195.0,
                         });
                     }
                 }
@@ -502,8 +504,16 @@ impl WindowAnimator {
         self.stop_anim();
         let (mon, _) = primary_monitor_rects();
         self.mon_rect = mon;
-        let w = (mon.right - mon.left).max(16);
-        let h = (mon.bottom - mon.top).max(16);
+        // Size the overlay & DIB tightly to the union of source & destination rects (+18px margin)
+        // instead of clearing/uploading a full 1920x1080 surface every frame.
+        let ux0 = (anim.src_rect.left.min(anim.dst_rect.left) - 18).max(mon.left);
+        let uy0 = (anim.src_rect.top.min(anim.dst_rect.top) - 18).max(mon.top);
+        let ux1 = (anim.src_rect.right.max(anim.dst_rect.right) + 18).min(mon.right);
+        let uy1 = (anim.src_rect.bottom.max(anim.dst_rect.bottom) + 18).min(mon.bottom);
+        let w = (ux1 - ux0).max(16);
+        let h = (uy1 - uy0).max(16);
+        self.dib_ox = ux0;
+        self.dib_oy = uy0;
         if !self.ensure_dib(w, h) {
             if anim.dwm_suppressed && unsafe { IsWindow(anim.hwnd) } != 0 {
                 set_dwm_transitions_disabled(anim.hwnd, false);
@@ -518,8 +528,8 @@ impl WindowAnimator {
             SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                mon.left,
-                mon.top,
+                ux0,
+                uy0,
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -529,7 +539,11 @@ impl WindowAnimator {
         self.render_frame();
         if !self.timer_running {
             self.timer_running = true;
-            unsafe { SetTimer(self.hwnd, TIMER_WIN_ANIM, 15, std::ptr::null()) };
+            if !self.hi_res_held {
+                acquire_high_res_timer();
+                self.hi_res_held = true;
+            }
+            unsafe { SetTimer(self.hwnd, TIMER_WIN_ANIM, 8, std::ptr::null()) };
         }
     }
 
@@ -538,9 +552,9 @@ impl WindowAnimator {
             self.stop_anim();
             return;
         };
-        let now = unsafe { GetTickCount64() };
-        let dt = now.saturating_sub(a.last_tick_ms).clamp(8, 50) as f32;
-        a.last_tick_ms = now;
+        let now_s = qpc_now_secs();
+        let dt = ((now_s - a.last_tick_secs).clamp(0.002, 0.045) * 1000.0) as f32;
+        a.last_tick_secs = now_s;
         a.t = (a.t + dt / a.duration_ms).min(1.0);
 
         if a.need_activate_at_end && !a.activated_yet && a.t >= 0.80 {
@@ -567,8 +581,8 @@ impl WindowAnimator {
             return;
         }
 
-        let ox = self.mon_rect.left;
-        let oy = self.mon_rect.top;
+        let ox = self.dib_ox;
+        let oy = self.dib_oy;
         let pixel_count = (w * h) as usize;
         let dst_buf = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u32, pixel_count) };
         dst_buf.fill(0);
@@ -981,16 +995,33 @@ fn capture_window_snapshot(hwnd: HWND) -> Option<WindowSnapshot> {
         let old = SelectObject(mem_dc, hbmp);
         std::ptr::write_bytes(bits, 0, (fw * fh * 4) as usize);
 
-        let mut captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
+        // Fast path (~1.5ms): if the window is currently foreground, capture directly from the screen DC
+        // via BitBlt rather than stalling another app's compositor with synchronous PrintWindow (40-120ms).
+        let is_fg = GetForegroundWindow() == hwnd;
+        let mut captured = false;
         let src_u32 = std::slice::from_raw_parts(bits as *const u32, (fw * fh) as usize);
-        if captured {
-            // Confirm PrintWindow didn't write an all-zero buffer
-            let sample = src_u32
-                .iter()
-                .step_by(((fw * fh) as usize / 64).max(1))
-                .any(|&p| (p & 0x00FF_FFFF) != 0);
-            if !sample {
-                captured = false;
+        if is_fg {
+            let ox = (vis.left - wr.left).max(0);
+            let oy = (vis.top - wr.top).max(0);
+            let cw = (vis.right - vis.left).min(fw - ox).max(1);
+            let ch = (vis.bottom - vis.top).min(fh - oy).max(1);
+            if BitBlt(mem_dc, ox, oy, cw, ch, screen_dc, vis.left, vis.top, SRCCOPY) != 0 {
+                captured = src_u32
+                    .iter()
+                    .step_by(((fw * fh) as usize / 64).max(1))
+                    .any(|&p| (p & 0x00FF_FFFF) != 0);
+            }
+        }
+        if !captured {
+            captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
+            if captured {
+                let sample = src_u32
+                    .iter()
+                    .step_by(((fw * fh) as usize / 64).max(1))
+                    .any(|&p| (p & 0x00FF_FFFF) != 0);
+                if !sample {
+                    captured = false;
+                }
             }
         }
         if !captured {

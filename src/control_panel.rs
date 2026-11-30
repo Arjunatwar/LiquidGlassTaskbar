@@ -1,11 +1,11 @@
 use crate::apps::SystemStatus;
-use crate::config::{AppConfig, DockSize, GlassMaterial, TaskbarStyle};
+use crate::config::{AppConfig, DockSize, GlassBlurMode, GlassMaterial, TaskbarStyle};
 use crate::glass::{
     argb, draw_glyph_audio_device, draw_glyph_back, draw_glyph_bluetooth,
     draw_glyph_brightness, draw_glyph_chevron, draw_glyph_dock_bar, draw_glyph_fullscreen,
     draw_glyph_lock, draw_glyph_media, draw_glyph_palette, draw_glyph_prism, draw_glyph_snip,
     draw_glyph_sparkles, draw_glyph_speaker, draw_glyph_wifi, draw_round_rect, draw_text,
-    draw_win_taskview_icon, fill_round_rect, GpFontGuard, LayeredSurface,
+    draw_win_taskview_icon, fill_round_rect, GlassAppearance, GpFontGuard, LayeredSurface,
 };
 use crate::system_hw::{
     query_bluetooth_status, query_wifi_status, BluetoothStatusInfo, WifiStatusInfo,
@@ -21,6 +21,7 @@ pub enum ControlPage {
     Main,
     Wifi,
     Bluetooth,
+    LiquidGlass,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +39,13 @@ pub enum ControlAction {
     OpenBluetoothSettings,
     ClickBtDevice(usize),
     OpenDisplaySettings,
-    CycleMaterial,
+    SetMaterial(GlassMaterial),
+    SetSeeThrough(f32),
+    SetRimGlow(f32),
+    SetBlurMode(GlassBlurMode),
+    ResetGlassDefaults,
+    OpenStudio,
+    ClosePanel,
     CycleStyle,
     ToggleGlassQuality,
     SetDockSize(DockSize),
@@ -60,7 +67,7 @@ pub enum ControlAction {
 struct CpZone {
     rect: RectF,
     action: ControlAction,
-    slider_kind: Option<u8>, // Some(1)=Volume, Some(2)=Magnification, Some(3)=Brightness
+    slider_kind: Option<u8>, // 1=Volume, 2=Magnification, 3=Brightness, 4=SeeThrough, 5=RimGlow
 }
 
 pub struct ControlPanel {
@@ -281,7 +288,7 @@ impl ControlPanel {
             ControlPage::Bluetooth => {
                 self.bt_info = query_bluetooth_status();
             }
-            ControlPage::Main => {}
+            ControlPage::Main | ControlPage::LiquidGlass => {}
         }
     }
 
@@ -314,6 +321,10 @@ impl ControlPanel {
                 TaskbarStyle::Mac => (368.0 * s, 434.0 * s),
                 _ => (388.0 * s, 438.0 * s),
             },
+            ControlPage::LiquidGlass => match cfg.style {
+                TaskbarStyle::Mac => (368.0 * s, 456.0 * s),
+                _ => (388.0 * s, 456.0 * s),
+            },
             ControlPage::Main => {
                 let has_bri = self.status.brightness_pct.is_some();
                 match cfg.style {
@@ -342,7 +353,29 @@ impl ControlPanel {
             self.win_y = (self.dock_top_y - self.win_h + (self.pad * 0.35) as i32)
                 .max(self.mon_rect.top + 8);
         }
-        self.sync_backdrop(pw.round() as i32, ph.round() as i32);
+        self.sync_backdrop(cfg, pw.round() as i32, ph.round() as i32);
+    }
+
+    pub fn open_page(
+        &mut self,
+        page: ControlPage,
+        mon_rect: RECT,
+        anchor_x: i32,
+        dock_top_y: i32,
+        cfg: &AppConfig,
+    ) {
+        if self.visible && self.page == page {
+            self.hide();
+            return;
+        }
+        if self.visible {
+            self.mon_rect = mon_rect;
+            self.anchor_x = anchor_x;
+            self.dock_top_y = dock_top_y;
+            self.set_page(page, cfg);
+            return;
+        }
+        self.show_at_page(page, mon_rect, anchor_x, dock_top_y, cfg);
     }
 
     pub fn toggle(&mut self, mon_rect: RECT, anchor_x: i32, dock_top_y: i32, cfg: &AppConfig) {
@@ -350,10 +383,21 @@ impl ControlPanel {
             self.hide();
             return;
         }
+        self.show_at_page(ControlPage::Main, mon_rect, anchor_x, dock_top_y, cfg);
+    }
+
+    fn show_at_page(
+        &mut self,
+        page: ControlPage,
+        mon_rect: RECT,
+        anchor_x: i32,
+        dock_top_y: i32,
+        cfg: &AppConfig,
+    ) {
         self.cfg_cache = cfg.clone();
         self.style = cfg.style;
         self.material = cfg.material;
-        self.page = ControlPage::Main;
+        self.page = page;
         self.status = SystemStatus::query_fast();
         crate::apps::refresh_hw_summary_async(self.notify_hwnd);
         self.hovered = None;
@@ -408,24 +452,24 @@ impl ControlPanel {
         }
     }
 
-    fn sync_backdrop(&self, pill_w: i32, pill_h: i32) {
+    fn sync_backdrop(&self, cfg: &AppConfig, pill_w: i32, pill_h: i32) {
         let bw = (pill_w - 6).max(10);
         let bh = (pill_h - 6).max(10);
         let r = match self.style {
             TaskbarStyle::Mac => (21.5 * self.scale).round().max(4.0) as i32,
             _ => (25.5 * self.scale).round().max(4.0) as i32,
         };
-        let palette = self.material.glass_colors();
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, r * 2, r * 2);
-            SetWindowRgn(self.backdrop_hwnd, rgn, TRUE);
-            set_window_composition_accent(
-                self.backdrop_hwnd,
-                ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                0,
-                palette.dwm_abgr,
-            );
-        }
+        let palette = self
+            .material
+            .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
+        sync_rounded_glass_backdrop(
+            self.backdrop_hwnd,
+            bw,
+            bh,
+            r,
+            cfg.glass_blur_mode,
+            palette.dwm_abgr,
+        );
     }
 
     fn start_anim(&mut self) {
@@ -525,16 +569,14 @@ impl ControlPanel {
         let bt_busy = self.bt_busy;
         let pad = self.pad;
         let style = cfg.style;
-        let material = cfg.material;
         let page = self.page;
 
-        self.surface.render_with_cached_pill_q(
+        self.surface.render_with_glass(
             self.win_w,
             self.win_h,
             pill_rect,
             radius,
-            material,
-            cfg.glass_quality,
+            GlassAppearance::from_cfg(cfg),
             style,
             s,
             None,
@@ -584,6 +626,16 @@ impl ControlPanel {
                         cfg,
                         &bt_info,
                         bt_busy,
+                        hovered,
+                        &mut zones,
+                    ),
+                    ControlPage::LiquidGlass => draw_liquid_glass_controller(
+                        gfx,
+                        pad,
+                        pill_w,
+                        pill_h,
+                        s,
+                        cfg,
                         hovered,
                         &mut zones,
                     ),
@@ -703,6 +755,8 @@ impl ControlPanel {
                     None
                 }
             }
+            4 => Some(ControlAction::SetSeeThrough((0.30 + frac * 0.65).clamp(0.30, 0.95))),
+            5 => Some(ControlAction::SetRimGlow(frac.clamp(0.0, 1.0))),
             _ => Some(ControlAction::SetMagnification((frac * 0.40 * 100.0).round() / 100.0)),
         }
     }
@@ -1005,33 +1059,27 @@ unsafe fn draw_mac_control_center(
     let midx = zones.len();
     zones.push(CpZone {
         rect: mat_r,
-        action: ControlAction::CycleMaterial,
+        action: ControlAction::ShowPage(ControlPage::LiquidGlass),
         slider_kind: None,
     });
     draw_subcard(gfx, rx, mini_y, mini_w, mini_h, 16.0 * s, hovered == Some(midx), false);
-    draw_glyph_sparkles(gfx, rx + mini_w * 0.5, mini_y + 23.0 * s, s * 0.9, argb(255, 110, 210, 255));
+    draw_glyph_prism(gfx, rx + mini_w * 0.5, mini_y + 23.0 * s, s * 0.95, argb(255, 110, 210, 255));
     let mf = GpFontGuard::new(
         "Segoe UI Variable Text",
-        9.8 * s,
+        9.4 * s,
         true,
         STRING_ALIGNMENT_CENTER,
         STRING_ALIGNMENT_CENTER,
         true,
     );
-    let short_mat = match cfg.material {
-        GlassMaterial::Crystal => "Crystal",
-        GlassMaterial::Frosted => "Frosted",
-        GlassMaterial::Obsidian => "Obsidian",
-        GlassMaterial::Aurora => "Aurora",
-    };
     draw_text(
         gfx,
-        short_mat,
+        &format!("Glass {}%", (cfg.glass_see_through * 100.0).round() as i32),
         &mf,
         RectF {
-            X: rx + 4.0 * s,
+            X: rx + 3.0 * s,
             Y: mini_y + 40.0 * s,
-            Width: mini_w - 8.0 * s,
+            Width: mini_w - 6.0 * s,
             Height: 18.0 * s,
         },
         palette.text_primary,
@@ -1358,6 +1406,22 @@ unsafe fn draw_mac_slider_card(
             s * 0.88,
             argb(245, 255, 236, 168),
         );
+    } else if slider_kind == 4 {
+        draw_glyph_prism(
+            gfx,
+            x + 20.0 * s,
+            track_y + track_h * 0.5,
+            s * 0.88,
+            argb(245, 130, 224, 255),
+        );
+    } else if slider_kind == 5 {
+        draw_glyph_sparkles(
+            gfx,
+            x + 20.0 * s,
+            track_y + track_h * 0.5,
+            s * 0.88,
+            argb(245, 220, 242, 255),
+        );
     } else {
         draw_glyph_prism(
             gfx,
@@ -1371,6 +1435,8 @@ unsafe fn draw_mac_slider_card(
     let action = match slider_kind {
         1 => ControlAction::SetVolume(frac),
         3 => ControlAction::SetBrightness(frac),
+        4 => ControlAction::SetSeeThrough((0.30 + frac * 0.65).clamp(0.30, 0.95)),
+        5 => ControlAction::SetRimGlow(frac.clamp(0.0, 1.0)),
         _ => ControlAction::SetMagnification(frac * 0.40),
     };
     let sl_rect = RectF {
@@ -1614,12 +1680,12 @@ unsafe fn draw_android_control_shade(
             true,
         ),
         (
-            "Glass Theme",
-            cfg.material.label(),
+            "Liquid Glass",
+            &format!("{} • {}%", cfg.material.short_label(), (cfg.glass_see_through * 100.0).round() as i32),
             true,
             2,
-            ControlAction::CycleMaterial,
-            false,
+            ControlAction::ShowPage(ControlPage::LiquidGlass),
+            true,
         ),
         (
             "Taskbar Style",
@@ -2732,6 +2798,254 @@ unsafe fn draw_bluetooth_subpanel(
             ("+ Pair Device", ControlAction::OpenBtPair),
             ("Sound Output", ControlAction::OpenSoundOutput),
             ("All Settings", ControlAction::OpenBluetoothSettings),
+        ],
+        hovered,
+        zones,
+    );
+}
+
+unsafe fn draw_liquid_glass_controller(
+    gfx: *mut GpGraphics,
+    pad: f32,
+    pw: f32,
+    ph: f32,
+    s: f32,
+    cfg: &AppConfig,
+    hovered: Option<usize>,
+    zones: &mut Vec<CpZone>,
+) {
+    let palette = cfg
+        .material
+        .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
+    let x0 = pad + 16.0 * s;
+    let y0 = pad + 16.0 * s;
+    let inner_w = pw - 32.0 * s;
+    let gap = 9.0 * s;
+
+    let mut cur_y = draw_subpanel_header(
+        gfx,
+        x0,
+        y0,
+        inner_w,
+        s,
+        "Liquid Glass",
+        cfg.glass_quality.is_high(),
+        true,
+        if cfg.glass_quality.is_high() { "HQ On" } else { "Std" },
+        ControlAction::ToggleGlassQuality,
+        hovered,
+        zones,
+    );
+
+    // Subtle live GPU mode indicator row
+    let badge_f = GpFontGuard::new(
+        "Segoe UI Variable Text",
+        9.5 * s,
+        true,
+        STRING_ALIGNMENT_CENTER,
+        STRING_ALIGNMENT_CENTER,
+        false,
+    );
+    fill_round_rect(gfx, x0, cur_y, inner_w, 22.0 * s, 11.0 * s, argb(42, 72, 187, 255));
+    draw_round_rect(
+        gfx,
+        x0,
+        cur_y,
+        inner_w,
+        22.0 * s,
+        11.0 * s,
+        argb(95, 130, 220, 255),
+        1.0 * s,
+    );
+    draw_text(
+        gfx,
+        &format!(
+            "{}  •  {}% SEE-THROUGH",
+            cfg.glass_blur_mode.gpu_badge(),
+            (cfg.glass_see_through * 100.0).round() as i32
+        ),
+        &badge_f,
+        RectF {
+            X: x0,
+            Y: cur_y,
+            Width: inner_w,
+            Height: 22.0 * s,
+        },
+        argb(245, 224, 245, 255),
+    );
+    cur_y += 30.0 * s;
+
+    // 4-up Material preset strip
+    let mat_gap = 7.0 * s;
+    let mat_w = (inner_w - mat_gap * 3.0) / 4.0;
+    let mat_h = 34.0 * s;
+    for (i, mat) in [
+        GlassMaterial::Crystal,
+        GlassMaterial::Frosted,
+        GlassMaterial::Obsidian,
+        GlassMaterial::Aurora,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mx = x0 + i as f32 * (mat_w + mat_gap);
+        let r = RectF {
+            X: mx,
+            Y: cur_y,
+            Width: mat_w,
+            Height: mat_h,
+        };
+        let zidx = zones.len();
+        zones.push(CpZone {
+            rect: r,
+            action: ControlAction::SetMaterial(*mat),
+            slider_kind: None,
+        });
+        let active = cfg.material == *mat;
+        draw_subcard(gfx, mx, cur_y, mat_w, mat_h, 13.0 * s, hovered == Some(zidx), active);
+        let mf = GpFontGuard::new(
+            "Segoe UI Variable Text",
+            10.2 * s,
+            active,
+            STRING_ALIGNMENT_CENTER,
+            STRING_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_text(
+            gfx,
+            mat.short_label(),
+            &mf,
+            r,
+            if active {
+                argb(255, 10, 16, 30)
+            } else {
+                palette.text_primary
+            },
+        );
+    }
+    cur_y += mat_h + gap;
+
+    // Live Slider 1: See-Through Transparency (30%..95%)
+    let see_frac = ((cfg.glass_see_through - 0.30) / 0.65).clamp(0.0, 1.0);
+    let see_pct = (cfg.glass_see_through * 100.0).round() as i32;
+    draw_mac_slider_card(
+        gfx,
+        x0,
+        cur_y,
+        inner_w,
+        58.0 * s,
+        s,
+        "See-Through Liquid Glass",
+        &format!("{}%", see_pct),
+        see_frac,
+        4,
+        false,
+        hovered,
+        zones,
+    );
+    cur_y += 58.0 * s + gap;
+
+    // Live Slider 2: Specular Rim & Surface Shine (0%..100%)
+    let rim_frac = cfg.glass_rim_glow.clamp(0.0, 1.0);
+    let rim_pct = (rim_frac * 100.0).round() as i32;
+    draw_mac_slider_card(
+        gfx,
+        x0,
+        cur_y,
+        inner_w,
+        58.0 * s,
+        s,
+        "Edge Shine & Specular Rim",
+        &format!("{}%", rim_pct),
+        rim_frac,
+        5,
+        false,
+        hovered,
+        zones,
+    );
+    cur_y += 58.0 * s + gap;
+
+    // GPU Backdrop Composition Card
+    let mode_card_h = 70.0 * s;
+    draw_subcard(gfx, x0, cur_y, inner_w, mode_card_h, 16.0 * s, false, false);
+    let title_f = GpFontGuard::new(
+        "Segoe UI Variable Text",
+        10.6 * s,
+        true,
+        STRING_ALIGNMENT_NEAR,
+        STRING_ALIGNMENT_CENTER,
+        false,
+    );
+    draw_text(
+        gfx,
+        "GPU Backdrop Composition (Lower = Less GPU)",
+        &title_f,
+        RectF {
+            X: x0 + 12.0 * s,
+            Y: cur_y + 6.0 * s,
+            Width: inner_w - 24.0 * s,
+            Height: 16.0 * s,
+        },
+        palette.text_primary,
+    );
+    let seg_gap = 6.0 * s;
+    let seg_w = (inner_w - 20.0 * s - seg_gap * 2.0) / 3.0;
+    for (i, bm) in [
+        GlassBlurMode::Acrylic,
+        GlassBlurMode::SoftBlur,
+        GlassBlurMode::PureClear,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bx = x0 + 10.0 * s + i as f32 * (seg_w + seg_gap);
+        let by = cur_y + 28.0 * s;
+        let r = RectF {
+            X: bx,
+            Y: by,
+            Width: seg_w,
+            Height: 31.0 * s,
+        };
+        let zidx = zones.len();
+        zones.push(CpZone {
+            rect: r,
+            action: ControlAction::SetBlurMode(*bm),
+            slider_kind: None,
+        });
+        let active = cfg.glass_blur_mode == *bm;
+        draw_subcard(gfx, bx, by, seg_w, 31.0 * s, 12.0 * s, hovered == Some(zidx), active);
+        let bf = GpFontGuard::new(
+            "Segoe UI Variable Text",
+            10.0 * s,
+            active,
+            STRING_ALIGNMENT_CENTER,
+            STRING_ALIGNMENT_CENTER,
+            true,
+        );
+        draw_text(
+            gfx,
+            bm.label(),
+            &bf,
+            r,
+            if active {
+                argb(255, 10, 16, 30)
+            } else {
+                palette.text_primary
+            },
+        );
+    }
+
+    let foot_y = pad + ph - 50.0 * s;
+    draw_footer_actions(
+        gfx,
+        x0,
+        foot_y,
+        inner_w,
+        s,
+        [
+            ("Reset Glass", ControlAction::ResetGlassDefaults),
+            ("Open Studio", ControlAction::OpenStudio),
+            ("Done", ControlAction::ClosePanel),
         ],
         hovered,
         zones,

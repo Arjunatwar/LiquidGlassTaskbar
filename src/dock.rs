@@ -7,7 +7,8 @@ use crate::glass::{
     argb, draw_android_drawer_icon, draw_android_nav_icon, draw_app_icon,
     draw_mac_launchpad_icon, draw_mac_trash_icon, draw_round_rect, draw_search_icon,
     draw_status_cluster_icons, draw_text, draw_win_taskview_icon, draw_windows_logo_icon,
-    fill_round_rect, measure_text_width, GpBrushGuard, GpFontGuard, LayeredSurface,
+    fill_round_rect, measure_text_width, GlassAppearance, GpBrushGuard, GpFontGuard,
+    LayeredSurface,
 };
 use crate::win32::*;
 use std::ffi::c_void;
@@ -23,6 +24,7 @@ pub const WM_APP_TOGGLE_CONTROL_PANEL: u32 = WM_APP + 16;
 pub const WM_APP_DOCK_APP_CLICK: u32 = WM_APP + 17; // wparam=idx, lparam: 0=focus/toggle, 1=minimize, 2=max/restore
 pub const WM_APP_TOGGLE_GLASS_QUALITY: u32 = WM_APP + 18;
 pub const WM_APP_VOLUME_DELTA: u32 = WM_APP + 19;
+pub const WM_APP_OPEN_GLASS_CONTROLLER: u32 = WM_APP + 21;
 pub const DOCK_FWD_BASE: u32 = WM_APP + 0x2000;
 
 #[derive(Clone)]
@@ -217,57 +219,6 @@ impl DockController {
         &self.entries
     }
 
-    pub fn live_hwnds(&self) -> Vec<HWND> {
-        let mut out = Vec::new();
-        for e in &self.entries {
-            for w in &e.windows {
-                out.push(w.hwnd);
-            }
-        }
-        out
-    }
-
-    /// Returns screen-space rectangle of the Dock icon belonging to `target_hwnd`
-    /// so Mac Genie/Scale minimize & restore animations aim straight into the icon!
-    #[allow(dead_code)]
-    pub fn icon_screen_rect_for_hwnd(&self, target_hwnd: HWND) -> Option<RECT> {
-        for item in &self.items {
-            if let DockItemKind::App(eidx) = item.kind {
-                if let Some(entry) = self.entries.get(eidx) {
-                    if entry.windows.iter().any(|w| w.hwnd == target_hwnd) {
-                        let l = self.win_x + item.x.round() as i32;
-                        let t = self.win_y + item.y.round() as i32;
-                        return Some(RECT {
-                            left: l,
-                            top: t,
-                            right: l + item.w.round() as i32,
-                            bottom: t + item.h.round() as i32,
-                        });
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    pub fn icon_screen_rect_for_entry(&self, eidx: usize) -> Option<RECT> {
-        for item in &self.items {
-            if let DockItemKind::App(i) = item.kind {
-                if i == eidx {
-                    let l = self.win_x + item.x.round() as i32;
-                    let t = self.win_y + item.y.round() as i32;
-                    return Some(RECT {
-                        left: l,
-                        top: t,
-                        right: l + item.w.round() as i32,
-                        bottom: t + item.h.round() as i32,
-                    });
-                }
-            }
-        }
-        None
-    }
-
     pub fn trigger_bounce_for_hwnd(&mut self, hwnd: HWND, cfg: &AppConfig) {
         if !self.visible {
             return;
@@ -317,8 +268,16 @@ impl DockController {
             }
             TaskbarStyle::NativeGlass => {
                 self.hide_windows();
-                let palette = cfg.material.glass_colors();
-                apply_native_taskbar_glass(palette.dwm_abgr, true, cfg.native_center_icons);
+                let palette = cfg
+                    .material
+                    .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
+                let use_acrylic = cfg.glass_blur_mode != crate::config::GlassBlurMode::SoftBlur;
+                let abgr = if cfg.glass_blur_mode == crate::config::GlassBlurMode::PureClear {
+                    0x04_20_18_14
+                } else {
+                    palette.dwm_abgr
+                };
+                apply_native_taskbar_glass(abgr, use_acrylic, cfg.native_center_icons);
             }
             TaskbarStyle::Stock => {
                 self.hide_windows();
@@ -953,21 +912,30 @@ impl DockController {
         }
     }
 
+    pub fn refresh_glass_backdrop(&mut self, cfg: &AppConfig) {
+        if cfg.style.is_custom_dock() && self.visible {
+            self.sync_backdrop_window(cfg);
+            self.render(cfg);
+        }
+    }
+
     fn sync_backdrop_window(&mut self, cfg: &AppConfig) {
         self.last_bd_offset = 0;
         let bw = (self.pill_rect.Width.round() as i32 - 6).max(12);
         let bh = (self.pill_rect.Height.round() as i32 - 6).max(12);
         let r = (self.pill_radius - 2.5 * self.scale).round().max(4.0) as i32;
-        let palette = cfg.material.glass_colors();
+        let palette = cfg
+            .material
+            .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
+        sync_rounded_glass_backdrop(
+            self.backdrop_hwnd,
+            bw,
+            bh,
+            r,
+            cfg.glass_blur_mode,
+            palette.dwm_abgr,
+        );
         unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, r * 2, r * 2);
-            SetWindowRgn(self.backdrop_hwnd, rgn, TRUE);
-            set_window_composition_accent(
-                self.backdrop_hwnd,
-                ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                0,
-                palette.dwm_abgr,
-            );
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
@@ -985,7 +953,9 @@ impl DockController {
             return;
         }
         let s = self.scale;
-        let palette = cfg.material.glass_colors();
+        let palette = cfg
+            .material
+            .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
         let base_pill = self.pill_rect;
         let radius = self.pill_radius;
         let style = cfg.style;
@@ -1026,13 +996,12 @@ impl DockController {
         }
         let pill = base_pill;
 
-        self.surface.render_with_cached_pill_q(
+        self.surface.render_with_glass(
             self.win_w,
             self.win_h,
             pill,
             radius,
-            cfg.material,
-            cfg.glass_quality,
+            GlassAppearance::from_cfg(cfg),
             style,
             s,
             None,
@@ -1870,8 +1839,8 @@ impl DockController {
                 });
                 AppendMenuW(hmenu, MF_STRING, 101, open_lbl.as_ptr());
                 if !e.windows.is_empty() {
-                    let min_lbl = to_wide("Minimize (Mac Animation)");
-                    let max_lbl = to_wide("Maximize / Restore (Mac Animation)");
+                    let min_lbl = to_wide("Minimize");
+                    let max_lbl = to_wide("Maximize / Restore");
                     AppendMenuW(hmenu, MF_STRING, 105, min_lbl.as_ptr());
                     AppendMenuW(hmenu, MF_STRING, 106, max_lbl.as_ptr());
                 }
@@ -1920,6 +1889,8 @@ impl DockController {
                 "High Quality Liquid Glass",
                 cfg.glass_quality == GlassQuality::High,
             );
+            let lg_lbl = to_wide("Liquid Glass Controller...");
+            AppendMenuW(hmenu, MF_STRING, 303, lg_lbl.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
             let undo_lbl = to_wide("Undo Last Change");
             let rb_lbl = to_wide("Rollback to Original Windows");
@@ -2006,6 +1977,9 @@ impl DockController {
                 }
                 302 => {
                     PostMessageW(self.notify_hwnd, WM_APP_EXIT_APP, 0, 0);
+                }
+                303 => {
+                    PostMessageW(self.notify_hwnd, WM_APP_OPEN_GLASS_CONTROLLER, 0, 0);
                 }
                 _ => {}
             }

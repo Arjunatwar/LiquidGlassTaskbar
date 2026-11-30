@@ -1,7 +1,26 @@
 use crate::apps::IconBitmap;
-use crate::config::{GlassMaterial, GlassPalette, GlassQuality, TaskbarStyle};
+use crate::config::{AppConfig, GlassMaterial, GlassPalette, GlassQuality, TaskbarStyle};
 use crate::win32::*;
 use std::ffi::c_void;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct GlassAppearance {
+    pub material: GlassMaterial,
+    pub quality: GlassQuality,
+    pub see_through: f32,
+    pub rim_glow: f32,
+}
+
+impl GlassAppearance {
+    pub fn from_cfg(cfg: &AppConfig) -> Self {
+        Self {
+            material: cfg.material,
+            quality: cfg.glass_quality,
+            see_through: cfg.glass_see_through,
+            rim_glow: cfg.glass_rim_glow,
+        }
+    }
+}
 
 pub fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
@@ -378,6 +397,8 @@ struct BgCacheKey {
     radius_tenths: i32,
     material: GlassMaterial,
     quality: GlassQuality,
+    see_through_pct: u8,
+    rim_glow_pct: u8,
     style: TaskbarStyle,
     extra_pill: Option<(i32, i32, i32, i32, i32)>,
 }
@@ -449,9 +470,14 @@ unsafe fn render_hq_liquid_glass_pill(
     h: i32,
     rect: RectF,
     radius: f32,
-    material: GlassMaterial,
+    appearance: GlassAppearance,
     scale: f32,
 ) {
+    let material = appearance.material;
+    let see = appearance.see_through.clamp(0.25, 0.96);
+    let fill_mul = (1.14 - see * 0.98).clamp(0.08, 0.92);
+    let shine_mul = (0.20 + appearance.rim_glow.clamp(0.0, 1.0) * 0.95).clamp(0.15, 1.25);
+
     let pixel_bytes = std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize);
     let max_spread = (15.0 * scale).ceil() as i32;
     let x_min = (rect.X.floor() as i32 - max_spread).max(0);
@@ -479,8 +505,8 @@ unsafe fn render_hq_liquid_glass_pill(
             let (d_sh, _, _) = sd_round_rect_grad(fx, fy - 4.0 * scale, rect, radius);
             if d_sh > -1.0 * scale {
                 let sd = d_sh.max(0.0);
-                let sa = ((sd * sd * shadow_k1).exp() * 0.21 + (sd * sd * shadow_k2).exp() * 0.11)
-                    .clamp(0.0, 0.34);
+                let sa = ((sd * sd * shadow_k1).exp() * 0.19 + (sd * sd * shadow_k2).exp() * 0.10)
+                    .clamp(0.0, 0.30);
                 if sa > 0.003 {
                     blend_premul(px_slice, 0.0, 0.0, 0.0, sa);
                 }
@@ -498,30 +524,31 @@ unsafe fn render_hq_liquid_glass_pill(
 
             let dither = hash_noise(x, y) - 0.5;
             let grain = if material == GlassMaterial::Frosted {
-                (hash_noise(x + 17, y + 31) - 0.5) * 9.0
+                (hash_noise(x + 17, y + 31) - 0.5) * (7.5 * (0.4 + fill_mul))
             } else {
                 0.0
             };
 
-            // 3. Base optical refraction glass fill gradient per material
+            // 3. Base crystal optical see-through fill gradient scaled by see_through setting
+            let obs_mul = (fill_mul * 1.38).clamp(0.12, 0.96);
             let (mut br, mut bg, mut bb, mut ba) = match material {
                 GlassMaterial::Crystal => (
                     236.0 - v * 28.0 + u * 10.0,
                     246.0 - v * 16.0 + u * 6.0,
                     255.0 - v * 4.0,
-                    0.29 - v * 0.11,
+                    (0.28 - v * 0.12) * fill_mul,
                 ),
                 GlassMaterial::Frosted => (
                     242.0 - v * 26.0,
                     247.0 - v * 16.0,
                     255.0 - v * 8.0,
-                    0.38 - v * 0.12,
+                    (0.38 - v * 0.14) * fill_mul,
                 ),
                 GlassMaterial::Obsidian => (
-                    26.0 + (1.0 - v) * 26.0,
-                    32.0 + (1.0 - v) * 24.0,
-                    48.0 + (1.0 - v) * 30.0,
-                    0.46 - v * 0.10,
+                    24.0 + (1.0 - v) * 26.0,
+                    30.0 + (1.0 - v) * 24.0,
+                    46.0 + (1.0 - v) * 30.0,
+                    (0.50 - v * 0.12) * obs_mul,
                 ),
                 GlassMaterial::Aurora => {
                     let wave = (u * std::f32::consts::PI * 1.4).sin();
@@ -529,63 +556,66 @@ unsafe fn render_hq_liquid_glass_pill(
                         205.0 + wave * 34.0 - v * 18.0,
                         230.0 - wave * 12.0 - v * 10.0,
                         255.0,
-                        0.32 - v * 0.10,
+                        (0.32 - v * 0.12) * fill_mul,
                     )
                 }
             };
 
-            // 4. Curved meniscus dome specular highlight + bottom caustic internal bounce
+            // 4. Curved meniscus dome specular highlight + bottom caustic glow (stays luminous even when ultra-clear)
             let edge_fade = smoothstep(0.0, 0.06, u) * smoothstep(1.0, 0.94, u);
-            let top_dome = ((1.0 - v / 0.44).clamp(0.0, 1.0)).powf(2.15) * edge_fade;
+            let top_dome = ((1.0 - v / 0.42).clamp(0.0, 1.0)).powf(2.25) * edge_fade;
             let dome_gain = match material {
                 GlassMaterial::Obsidian => 0.16,
-                GlassMaterial::Frosted => 0.27,
-                _ => 0.25,
-            };
-            let glint_band = (-((u * 0.55 + v * 0.85) - 0.28).powi(2) * 24.0).exp() * 0.10;
+                GlassMaterial::Frosted => 0.25,
+                _ => 0.24,
+            } * shine_mul;
+            let glint_band = (-((u * 0.55 + v * 0.85) - 0.28).powi(2) * 26.0).exp() * 0.09 * shine_mul;
             let sheen = top_dome * dome_gain + glint_band * edge_fade;
             br += sheen * 255.0 + grain;
             bg += sheen * 255.0 + grain;
             bb += sheen * 255.0 + grain;
-            ba += sheen * 0.42;
+            ba += sheen * 0.22 * (0.45 + fill_mul * 0.55);
 
             // Internal bottom liquid caustic glow
             let depth_in = (-d / scale).max(0.0);
             let bot_caustic = ((v - 0.68) / 0.32).clamp(0.0, 1.0).powi(2)
                 * (-((depth_in - 3.0) / 5.5).powi(2)).exp()
-                * 0.14;
+                * 0.13
+                * shine_mul;
             br += bot_caustic * 195.0;
             bg += bot_caustic * 230.0;
             bb += bot_caustic * 255.0;
-            ba += bot_caustic * 0.45;
+            ba += bot_caustic * 0.34;
 
-            // 5. Thick optical inner groove + Fresnel prismatic specular rim
+            // 5. Crisp optical inner groove + Fresnel prismatic specular rim
             let groove = smoothstep(0.9, 1.8, depth_in) * smoothstep(3.8, 2.0, depth_in);
             let groove_dark = match material {
                 GlassMaterial::Obsidian => 0.34,
-                _ => 0.17,
+                _ => 0.15,
             };
             br *= 1.0 - groove * groove_dark;
             bg *= 1.0 - groove * groove_dark;
             bb *= 1.0 - groove * groove_dark;
-            ba += groove * 0.08;
+            ba += groove * 0.06 * shine_mul.min(1.0);
 
-            // Chromatic Fresnel edge dispersion (signature liquid prism bevel)
-            let rim = smoothstep(2.4, 0.4, depth_in);
+            // Chromatic Fresnel edge dispersion (signature crystal liquid prism bevel)
+            let rim = smoothstep(2.4, 0.35, depth_in);
             let key_light = (0.58 - 0.34 * ny - 0.18 * nx).clamp(0.18, 1.0);
             let rim_strength = rim * key_light;
             let prism = (-((nx - ny) * 0.7)).clamp(-1.0, 1.0);
             let disp_r = if prism > 0.0 { prism * 34.0 } else { 0.0 };
             let disp_b = if prism < 0.0 { (-prism) * 44.0 } else { 22.0 };
             let rim_lum = match material {
-                GlassMaterial::Obsidian => 225.0,
+                GlassMaterial::Obsidian => 228.0,
                 _ => 255.0,
             };
-            let rim_alpha = rim_strength
+            let rim_alpha = (rim_strength
                 * match material {
                     GlassMaterial::Obsidian => 0.64,
                     _ => 0.78,
-                };
+                }
+                * shine_mul)
+                .clamp(0.0, 0.96);
             br += rim_alpha * (rim_lum + disp_r);
             bg += rim_alpha * rim_lum;
             bb += rim_alpha * (rim_lum + disp_b);
@@ -706,9 +736,43 @@ impl LayeredSurface {
     ) where
         F: FnOnce(*mut GpGraphics),
     {
+        self.render_with_glass(
+            w,
+            h,
+            pill,
+            radius,
+            GlassAppearance {
+                material,
+                quality,
+                see_through: 0.80,
+                rim_glow: 0.88,
+            },
+            style,
+            scale,
+            extra_pill,
+            draw_fg,
+        );
+    }
+
+    pub fn render_with_glass<F>(
+        &mut self,
+        w: i32,
+        h: i32,
+        pill: RectF,
+        radius: f32,
+        appearance: GlassAppearance,
+        style: TaskbarStyle,
+        scale: f32,
+        extra_pill: Option<(RectF, f32)>,
+        draw_fg: F,
+    ) where
+        F: FnOnce(*mut GpGraphics),
+    {
         if !self.ensure_size(w, h) {
             return;
         }
+        let see_pct = (appearance.see_through.clamp(0.25, 0.96) * 100.0).round() as u8;
+        let rim_pct = (appearance.rim_glow.clamp(0.0, 1.0) * 100.0).round() as u8;
         let key = BgCacheKey {
             w,
             h,
@@ -717,8 +781,10 @@ impl LayeredSurface {
             pw: pill.Width.round() as i32,
             ph: pill.Height.round() as i32,
             radius_tenths: (radius * 10.0).round() as i32,
-            material,
-            quality,
+            material: appearance.material,
+            quality: appearance.quality,
+            see_through_pct: see_pct,
+            rim_glow_pct: rim_pct,
             style,
             extra_pill: extra_pill.map(|(r, er)| {
                 (
@@ -733,18 +799,20 @@ impl LayeredSurface {
 
         unsafe {
             let pixel_count = (w * h) as usize;
-            let palette = material.glass_colors();
+            let palette = appearance
+                .material
+                .glass_palette(appearance.see_through, appearance.rim_glow);
 
             if self.bg_key.as_ref() != Some(&key) {
                 std::ptr::write_bytes(self.bits, 0, pixel_count * 4);
-                if quality.is_high() {
+                if appearance.quality.is_high() {
                     render_hq_liquid_glass_pill(
                         self.bits,
                         w,
                         h,
                         pill,
                         radius,
-                        material,
+                        appearance,
                         scale,
                     );
                     if let Some((erect, erad)) = extra_pill {
@@ -754,7 +822,7 @@ impl LayeredSurface {
                             h,
                             erect,
                             erad,
-                            material,
+                            appearance,
                             scale,
                         );
                     }

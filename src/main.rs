@@ -9,18 +9,18 @@ mod glass;
 mod studio;
 mod system_hw;
 mod win32;
-mod win_anim;
 
 use apps::{
     activate_hwnd, default_pinned_apps, discover_installed_apps, enumerate_live_windows,
     launch_app, primary_monitor_rects, IconCache, InstalledApp, SystemStatus,
 };
-use config::{AppConfig, GlassMaterial, GlassQuality, SystemSnapshot, TaskbarStyle, WindowAnimStyle};
+use config::{AppConfig, GlassBlurMode, GlassMaterial, GlassQuality, SystemSnapshot, TaskbarStyle};
 use control_panel::{ControlAction, ControlPage, ControlPanel, CP_FWD_BASE};
 use dock::{
     DockController, DOCK_FWD_BASE, WM_APP_DOCK_APP_CLICK, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK,
-    WM_APP_OPEN_STUDIO, WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER,
-    WM_APP_TOGGLE_GLASS_QUALITY, WM_APP_UNDO_CHANGE, WM_APP_VOLUME_DELTA,
+    WM_APP_OPEN_GLASS_CONTROLLER, WM_APP_OPEN_STUDIO, WM_APP_SET_STYLE_ID,
+    WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER, WM_APP_TOGGLE_GLASS_QUALITY,
+    WM_APP_UNDO_CHANGE, WM_APP_VOLUME_DELTA,
 };
 use drawer::{AppDrawer, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
 use glass::LayeredSurface;
@@ -30,7 +30,6 @@ use studio::{
 };
 use system_hw::WM_APP_HW_REFRESH;
 use win32::*;
-use win_anim::{WindowAnimator, ANIM_FWD_BASE};
 
 const TIMER_DEBOUNCE_REFRESH: usize = 10;
 const TIMER_STATUS_SYNC: usize = 11;
@@ -49,7 +48,6 @@ struct AppState {
     drawer: Box<AppDrawer>,
     control_panel: Box<ControlPanel>,
     studio: Box<StudioWindow>,
-    anim: Box<WindowAnimator>,
     pending_refresh: bool,
 }
 
@@ -163,7 +161,9 @@ fn run_self_test() -> i32 {
     let mut cfg_rt = AppConfig::default();
     cfg_rt.style = TaskbarStyle::Android;
     cfg_rt.glass_quality = GlassQuality::High;
-    cfg_rt.window_anim = WindowAnimStyle::Genie;
+    cfg_rt.glass_blur_mode = GlassBlurMode::Acrylic;
+    cfg_rt.glass_see_through = 0.85;
+    cfg_rt.glass_rim_glow = 0.90;
     let json = serde_json::to_string(&cfg_rt).unwrap_or_default();
     let parsed: Result<AppConfig, _> = serde_json::from_str(&json);
     let snap = SystemSnapshot {
@@ -241,6 +241,7 @@ fn run_preview_export(out_dir: &str) -> i32 {
     cfg.style = TaskbarStyle::Mac;
     dock.render_preview_bmp(&cfg, &mut icons, Some(3), &format!("{}\\preview_mac.bmp", out_dir));
     cp.render_preview_bmp(&cfg, &format!("{}\\preview_cp_mac.bmp", out_dir));
+    cp.render_preview_bmp_page(&cfg, ControlPage::LiquidGlass, &format!("{}\\preview_cp_glass.bmp", out_dir));
     cp.render_preview_bmp_page(&cfg, ControlPage::Wifi, &format!("{}\\preview_cp_wifi.bmp", out_dir));
     cp.render_preview_bmp_page(&cfg, ControlPage::Bluetooth, &format!("{}\\preview_cp_bt.bmp", out_dir));
 
@@ -394,7 +395,6 @@ fn main() {
         let control_panel = ControlPanel::new(hinstance, ctrl_hwnd);
         let show_studio_on_start = !is_autostart || args.iter().any(|a| a == "--studio");
         let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), show_studio_on_start);
-        let anim = WindowAnimator::new(hinstance, ctrl_hwnd);
 
         let mut state = Box::new(AppState {
             cfg,
@@ -406,7 +406,6 @@ fn main() {
             drawer,
             control_panel,
             studio,
-            anim,
             pending_refresh: false,
         });
 
@@ -420,9 +419,6 @@ fn main() {
         state_ref
             .dock
             .apply_style_and_refresh(&state_ref.cfg, &mut state_ref.icons);
-        state_ref
-            .anim
-            .update_tracked_windows(&state_ref.dock.live_hwnds());
         apps::refresh_hw_summary_async(ctrl_hwnd);
 
         let hook_fg = SetWinEventHook(
@@ -500,12 +496,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_WINEVENT_DIRTY => {
             let ev = wparam as u32;
             let thwnd = lparam as HWND;
-            if !thwnd.is_null() {
-                if ev == EVENT_SYSTEM_FOREGROUND {
-                    st.anim.refresh_foreground_snapshot(thwnd);
-                } else if ev == EVENT_SYSTEM_MINIMIZEEND {
-                    st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
-                }
+            if !thwnd.is_null() && ev == EVENT_SYSTEM_MINIMIZEEND {
+                st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
             }
             if st.cfg.style.is_custom_dock()
                 && st.cfg.avoid_window_overlap
@@ -521,7 +513,6 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     st.control_panel.surface_hwnd,
                     st.control_panel.backdrop_hwnd,
                     st.studio.hwnd,
-                    st.anim.hwnd,
                 ];
                 system_hw::fit_newly_shown_window(thwnd, &own);
             }
@@ -542,7 +533,6 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 st.pending_refresh = false;
                 st.dock
                     .refresh_windows_and_redraw(&st.cfg, &mut st.icons, false);
-                st.anim.update_tracked_windows(&st.dock.live_hwnds());
             } else if wparam == TIMER_STATUS_SYNC {
                 st.dock.check_fullscreen_state(&st.cfg);
                 st.dock.refresh_status_if_changed(&st.cfg);
@@ -553,18 +543,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             0
         }
-        m if m >= ANIM_FWD_BASE && m < ANIM_FWD_BASE + 0x100 => {
-            st.anim.handle_timer_tick();
-            0
-        }
         WM_APP_DOCK_APP_CLICK => {
             let eidx = wparam;
             let mode = lparam;
             if let Some(entry) = st.dock.entries().get(eidx).cloned() {
-                let icon_rect = st
-                    .dock
-                    .icon_screen_rect_for_entry(eidx)
-                    .unwrap_or_else(|| st.dock.monitor_rect());
                 if entry.windows.is_empty() {
                     launch_app(&entry.target, entry.is_aumid);
                 } else if mode == 1 {
@@ -574,8 +556,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         .find(|w| IsIconic(w.hwnd) == 0)
                         .or_else(|| entry.windows.first())
                     {
-                        st.anim
-                            .animate_minimize_hwnd(w.hwnd, icon_rect, st.cfg.window_anim);
+                        ShowWindow(w.hwnd, SW_MINIMIZE);
                     }
                 } else if mode == 2 {
                     if let Some(w) = entry
@@ -584,35 +565,29 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         .find(|w| w.is_foreground)
                         .or_else(|| entry.windows.first())
                     {
-                        st.anim.animate_toggle_maximize(w.hwnd, st.cfg.window_anim);
+                        if IsIconic(w.hwnd) != 0 {
+                            ShowWindow(w.hwnd, SW_RESTORE);
+                        }
+                        let cmd = if IsZoomed(w.hwnd) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOWMAXIMIZED
+                        };
+                        ShowWindow(w.hwnd, cmd);
+                        activate_hwnd(w.hwnd);
                     }
                 } else if entry.windows.len() == 1 {
                     let w = &entry.windows[0];
                     if w.is_foreground && IsIconic(w.hwnd) == 0 {
-                        st.anim
-                            .animate_minimize_hwnd(w.hwnd, icon_rect, st.cfg.window_anim);
-                    } else if IsIconic(w.hwnd) != 0 {
-                        st.anim
-                            .animate_restore_and_activate(w.hwnd, icon_rect, st.cfg.window_anim);
+                        ShowWindow(w.hwnd, SW_MINIMIZE);
                     } else {
                         activate_hwnd(w.hwnd);
                     }
                 } else if let Some(pos) = entry.windows.iter().position(|w| w.is_foreground) {
                     let next = &entry.windows[(pos + 1) % entry.windows.len()];
-                    if IsIconic(next.hwnd) != 0 {
-                        st.anim
-                            .animate_restore_and_activate(next.hwnd, icon_rect, st.cfg.window_anim);
-                    } else {
-                        activate_hwnd(next.hwnd);
-                    }
+                    activate_hwnd(next.hwnd);
                 } else {
-                    let first = &entry.windows[0];
-                    if IsIconic(first.hwnd) != 0 {
-                        st.anim
-                            .animate_restore_and_activate(first.hwnd, icon_rect, st.cfg.window_anim);
-                    } else {
-                        activate_hwnd(first.hwnd);
-                    }
+                    activate_hwnd(entry.windows[0].hwnd);
                 }
             }
             0
@@ -631,6 +606,17 @@ unsafe extern "system" fn ctrl_wnd_proc(
         }
         WM_APP_OPEN_STUDIO => {
             st.studio.show_and_focus();
+            0
+        }
+        WM_APP_OPEN_GLASS_CONTROLLER => {
+            st.drawer.hide();
+            st.control_panel.open_page(
+                ControlPage::LiquidGlass,
+                st.dock.monitor_rect(),
+                st.dock.status_pill_center_x(),
+                st.dock.dock_pill_top_screen_y(),
+                &st.cfg,
+            );
             0
         }
         WM_APP_TOGGLE_DRAWER => {
@@ -690,6 +676,16 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 if let Some(cmd) = st.studio.show_tray_menu(&st.cfg) {
                     match cmd {
                         1 => st.studio.show_and_focus(),
+                        2 => {
+                            st.drawer.hide();
+                            st.control_panel.open_page(
+                                ControlPage::LiquidGlass,
+                                st.dock.monitor_rect(),
+                                st.dock.status_pill_center_x(),
+                                st.dock.dock_pill_top_screen_y(),
+                                &st.cfg,
+                            );
+                        }
                         10 => set_style(st, TaskbarStyle::Mac),
                         11 => set_style(st, TaskbarStyle::Android),
                         12 => set_style(st, TaskbarStyle::WindowsGlass),
@@ -727,6 +723,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.cfg.save();
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                        st.control_panel.refresh_with_cfg(&st.cfg);
                     }
                     StudioAction::SetGlassQuality(q) => {
                         if st.cfg.glass_quality != q {
@@ -734,9 +731,37 @@ unsafe extern "system" fn ctrl_wnd_proc(
                             st.cfg.glass_quality = q;
                             st.cfg.save();
                             st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
-                            st.dock.refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                            st.dock.refresh_glass_backdrop(&st.cfg);
                             st.control_panel.refresh_with_cfg(&st.cfg);
                         }
+                    }
+                    StudioAction::SetBlurMode(bm) => {
+                        if st.cfg.glass_blur_mode != bm {
+                            push_history(st);
+                            st.cfg.glass_blur_mode = bm;
+                            st.cfg.save();
+                            st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                            st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                            st.control_panel.refresh_with_cfg(&st.cfg);
+                        }
+                    }
+                    StudioAction::SetSeeThroughPreset(v) => {
+                        push_history(st);
+                        st.cfg.glass_see_through = v.clamp(0.25, 0.96);
+                        st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock.refresh_glass_backdrop(&st.cfg);
+                        st.control_panel.refresh_with_cfg(&st.cfg);
+                    }
+                    StudioAction::OpenGlassController => {
+                        st.drawer.hide();
+                        st.control_panel.open_page(
+                            ControlPage::LiquidGlass,
+                            st.dock.monitor_rect(),
+                            st.dock.status_pill_center_x(),
+                            st.dock.dock_pill_top_screen_y(),
+                            &st.cfg,
+                        );
                     }
                     StudioAction::SetDockSize(sz) => {
                         push_history(st);
@@ -756,14 +781,6 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.cfg.save();
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock.render(&st.cfg);
-                    }
-                    StudioAction::SetWindowAnim(wa) => {
-                        if st.cfg.window_anim != wa {
-                            push_history(st);
-                            st.cfg.window_anim = wa;
-                            st.cfg.save();
-                            st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
-                        }
                     }
                     StudioAction::ToggleAvoidOverlap => {
                         push_history(st);
@@ -1067,19 +1084,67 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
             st.control_panel.hide();
             send_win_combo(VK_TAB);
         }
-        ControlAction::CycleMaterial => {
+        ControlAction::SetMaterial(mat) => {
+            if st.cfg.material != mat {
+                push_history(st);
+                st.cfg.material = mat;
+                st.cfg.save();
+                st.studio
+                    .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                st.control_panel.refresh_with_cfg(&st.cfg);
+            }
+        }
+        ControlAction::SetSeeThrough(v) => {
+            let quantized = (v.clamp(0.25, 0.96) * 100.0).round() / 100.0;
+            if (st.cfg.glass_see_through - quantized).abs() >= 0.005 {
+                st.cfg.glass_see_through = quantized;
+                st.cfg.save();
+                st.studio
+                    .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                st.dock.refresh_glass_backdrop(&st.cfg);
+                st.control_panel.refresh_with_cfg(&st.cfg);
+            }
+        }
+        ControlAction::SetRimGlow(v) => {
+            let quantized = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+            if (st.cfg.glass_rim_glow - quantized).abs() >= 0.005 {
+                st.cfg.glass_rim_glow = quantized;
+                st.cfg.save();
+                st.dock.render(&st.cfg);
+                st.control_panel.redraw(&st.cfg);
+            }
+        }
+        ControlAction::SetBlurMode(bm) => {
+            if st.cfg.glass_blur_mode != bm {
+                push_history(st);
+                st.cfg.glass_blur_mode = bm;
+                st.cfg.save();
+                st.studio
+                    .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
+                st.control_panel.refresh_with_cfg(&st.cfg);
+            }
+        }
+        ControlAction::ResetGlassDefaults => {
             push_history(st);
-            st.cfg.material = match st.cfg.material {
-                GlassMaterial::Crystal => GlassMaterial::Frosted,
-                GlassMaterial::Frosted => GlassMaterial::Obsidian,
-                GlassMaterial::Obsidian => GlassMaterial::Aurora,
-                GlassMaterial::Aurora => GlassMaterial::Crystal,
-            };
+            st.cfg.material = GlassMaterial::Crystal;
+            st.cfg.glass_quality = GlassQuality::High;
+            st.cfg.glass_blur_mode = GlassBlurMode::Acrylic;
+            st.cfg.glass_see_through = 0.80;
+            st.cfg.glass_rim_glow = 0.88;
             st.cfg.save();
             st.studio
                 .sync_state_and_repaint(&st.cfg, st.history.len(), None);
             st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
             st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::OpenStudio => {
+            st.control_panel.hide();
+            st.studio.show_and_focus();
+        }
+        ControlAction::ClosePanel => {
+            st.control_panel.hide();
         }
         ControlAction::CycleStyle => {
             let next = match st.cfg.style {

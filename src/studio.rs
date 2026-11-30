@@ -1,5 +1,5 @@
 use crate::apps::primary_monitor_rects;
-use crate::config::{AppConfig, DockSize, GlassMaterial, GlassQuality, TaskbarStyle, WindowAnimStyle};
+use crate::config::{AppConfig, DockSize, GlassBlurMode, GlassMaterial, GlassQuality, TaskbarStyle};
 use crate::glass::{
     argb, create_round_rect_path, draw_round_rect, draw_studio_gear_icon, draw_text,
     fill_round_rect, GpBrushGuard, GpFontGuard,
@@ -21,9 +21,11 @@ pub enum StudioAction {
     SetStyle(TaskbarStyle),
     SetMaterial(GlassMaterial),
     SetGlassQuality(GlassQuality),
+    SetBlurMode(GlassBlurMode),
+    SetSeeThroughPreset(f32),
+    OpenGlassController,
     SetDockSize(DockSize),
     SetMagnification(u8), // 0=Off, 1=Subtle, 2=Mac Pro
-    SetWindowAnim(WindowAnimStyle),
     ToggleAvoidOverlap,
     ToggleAutoHideDock,
     ToggleFullscreenAutoHide,
@@ -685,22 +687,36 @@ impl StudioWindow {
             );
         }
 
-        // Section 2: Liquid Glass Material + High Quality Toggle
+        // Section 2: Liquid Glass Material + GPU Composition + Optical Shader
         draw_text(
             gfx,
-            "LIQUID GLASS MATERIAL",
+            "LIQUID GLASS",
             &sec_font,
             RectF {
                 X: 24.0 * s,
-                Y: 242.0 * s,
-                Width: 260.0 * s,
+                Y: 240.0 * s,
+                Width: 130.0 * s,
                 Height: 22.0 * s,
             },
             argb(185, 200, 218, 248),
         );
+        self.draw_pill_btn(
+            gfx,
+            RectF {
+                X: 152.0 * s,
+                Y: 239.0 * s,
+                Width: 126.0 * s,
+                Height: 24.0 * s,
+            },
+            "Glass Controller...",
+            false,
+            false,
+            hovered,
+            StudioAction::OpenGlassController,
+        );
         let q_lbl = GpFontGuard::new(
             "Segoe UI Variable Text",
-            11.0 * s,
+            10.8 * s,
             false,
             STRING_ALIGNMENT_FAR,
             STRING_ALIGNMENT_CENTER,
@@ -708,12 +724,47 @@ impl StudioWindow {
         );
         draw_text(
             gfx,
-            "Glass Shader:",
+            "GPU:",
             &q_lbl,
             RectF {
-                X: w - 340.0 * s,
+                X: 282.0 * s,
+                Y: 239.0 * s,
+                Width: 38.0 * s,
+                Height: 24.0 * s,
+            },
+            argb(190, 200, 218, 248),
+        );
+        for (bi, (bm, blbl)) in [
+            (GlassBlurMode::Acrylic, "Acrylic"),
+            (GlassBlurMode::SoftBlur, "Light"),
+            (GlassBlurMode::PureClear, "0% Clear"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.draw_pill_btn(
+                gfx,
+                RectF {
+                    X: 326.0 * s + bi as f32 * 78.0 * s,
+                    Y: 239.0 * s,
+                    Width: 74.0 * s,
+                    Height: 24.0 * s,
+                },
+                blbl,
+                cfg.glass_blur_mode == *bm,
+                false,
+                hovered,
+                StudioAction::SetBlurMode(*bm),
+            );
+        }
+        draw_text(
+            gfx,
+            "Shader:",
+            &q_lbl,
+            RectF {
+                X: w - 294.0 * s,
                 Y: 240.0 * s,
-                Width: 100.0 * s,
+                Width: 56.0 * s,
                 Height: 24.0 * s,
             },
             argb(190, 200, 218, 248),
@@ -721,9 +772,9 @@ impl StudioWindow {
         self.draw_pill_btn(
             gfx,
             RectF {
-                X: w - 234.0 * s,
+                X: w - 232.0 * s,
                 Y: 239.0 * s,
-                Width: 96.0 * s,
+                Width: 94.0 * s,
                 Height: 24.0 * s,
             },
             "Standard",
@@ -992,7 +1043,7 @@ impl StudioWindow {
 
         draw_text(
             gfx,
-            "Mac Window Animations (Minimize / Maximize)",
+            "See-Through Liquid Glass",
             &lbl_font,
             RectF {
                 X: lx,
@@ -1002,10 +1053,16 @@ impl StudioWindow {
             },
             argb(235, 238, 246, 255),
         );
-        for (i, wa) in [WindowAnimStyle::Genie, WindowAnimStyle::Scale, WindowAnimStyle::Off]
-            .iter()
-            .enumerate()
-        {
+        let see_presets = [
+            (0.55f32, "Tinted 55%", cfg.glass_see_through < 0.68),
+            (
+                0.80,
+                "Crystal 80%",
+                cfg.glass_see_through >= 0.68 && cfg.glass_see_through < 0.87,
+            ),
+            (0.92, "Ultra 92%", cfg.glass_see_through >= 0.87),
+        ];
+        for (i, (val, label, active)) in see_presets.iter().enumerate() {
             let r = RectF {
                 X: lx + i as f32 * (seg_w + 6.0 * s),
                 Y: panel_y + 138.0 * s,
@@ -1015,11 +1072,11 @@ impl StudioWindow {
             self.draw_pill_btn(
                 gfx,
                 r,
-                wa.label(),
-                cfg.window_anim == *wa,
+                label,
+                *active,
                 false,
                 hovered,
-                StudioAction::SetWindowAnim(*wa),
+                StudioAction::SetSeeThroughPreset(*val),
             );
         }
 
@@ -1534,7 +1591,9 @@ impl StudioWindow {
         unsafe {
             let hmenu = CreatePopupMenu();
             let open_lbl = to_wide("Open Liquid Glass Studio");
+            let glass_lbl = to_wide("Liquid Glass Controller...");
             AppendMenuW(hmenu, MF_STRING, 1, open_lbl.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, 2, glass_lbl.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
             let add_st = |id: usize, name: &str, active: bool| {

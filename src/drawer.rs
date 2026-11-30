@@ -1,8 +1,8 @@
 use crate::apps::{launch_app, normalize_app_id, IconBitmap, IconCache, InstalledApp};
-use crate::config::{AppConfig, GlassMaterial, GlassQuality, PinnedApp, TaskbarStyle};
+use crate::config::{AppConfig, GlassBlurMode, GlassMaterial, GlassQuality, PinnedApp, TaskbarStyle};
 use crate::glass::{
     argb, draw_app_icon, draw_round_rect, draw_search_icon, draw_text, fill_round_rect,
-    GpFontGuard, LayeredSurface,
+    GlassAppearance, GpFontGuard, LayeredSurface,
 };
 use crate::win32::*;
 use std::ffi::c_void;
@@ -36,6 +36,9 @@ pub struct AppDrawer {
     last_anim_secs: f64,
     material: GlassMaterial,
     quality: GlassQuality,
+    blur_mode: GlassBlurMode,
+    see_through: f32,
+    rim_glow: f32,
     style: TaskbarStyle,
     notify_hwnd: HWND,
     pinned_ids: Vec<String>,
@@ -78,6 +81,9 @@ impl AppDrawer {
             last_anim_secs: 0.0,
             material: GlassMaterial::Crystal,
             quality: GlassQuality::High,
+            blur_mode: GlassBlurMode::Acrylic,
+            see_through: 0.80,
+            rim_glow: 0.88,
             style: TaskbarStyle::Android,
             notify_hwnd,
             pinned_ids: Vec::new(),
@@ -194,6 +200,9 @@ impl AppDrawer {
         }
         self.material = cfg.material;
         self.quality = cfg.glass_quality;
+        self.blur_mode = cfg.glass_blur_mode;
+        self.see_through = cfg.glass_see_through;
+        self.rim_glow = cfg.glass_rim_glow;
         self.style = cfg.style;
         self.pinned_ids = cfg.pinned_apps.iter().map(|p| p.id.clone()).collect();
         self.query.clear();
@@ -310,6 +319,9 @@ impl AppDrawer {
     pub fn render_preview_bmp(&mut self, cfg: &AppConfig, icons: &mut IconCache, path: &str) {
         self.material = cfg.material;
         self.quality = cfg.glass_quality;
+        self.blur_mode = cfg.glass_blur_mode;
+        self.see_through = cfg.glass_see_through;
+        self.rim_glow = cfg.glass_rim_glow;
         self.style = cfg.style;
         self.pinned_ids = cfg.pinned_apps.iter().map(|p| p.id.clone()).collect();
         self.scale = 1.25;
@@ -331,17 +343,15 @@ impl AppDrawer {
         let bw = (pill_w - 6).max(10);
         let bh = (pill_h - 6).max(10);
         let radius = (23.5 * self.scale).round().max(4.0) as i32;
-        let palette = self.material.glass_colors();
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
-            SetWindowRgn(self.backdrop_hwnd, rgn, TRUE);
-            set_window_composition_accent(
-                self.backdrop_hwnd,
-                ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                0,
-                palette.dwm_abgr,
-            );
-        }
+        let palette = self.material.glass_palette(self.see_through, self.rim_glow);
+        sync_rounded_glass_backdrop(
+            self.backdrop_hwnd,
+            bw,
+            bh,
+            radius,
+            self.blur_mode,
+            palette.dwm_abgr,
+        );
     }
 
     fn apply_filter(&mut self) {
@@ -422,13 +432,17 @@ impl AppDrawer {
         let total_count = self.filtered.len();
         let scroll_row = self.scroll_row;
 
-        self.surface.render_with_cached_pill_q(
+        self.surface.render_with_glass(
             self.win_w,
             self.win_h,
             pill_rect,
             radius,
-            self.material,
-            self.quality,
+            GlassAppearance {
+                material: self.material,
+                quality: self.quality,
+                see_through: self.see_through,
+                rim_glow: self.rim_glow,
+            },
             self.style,
             s,
             None,

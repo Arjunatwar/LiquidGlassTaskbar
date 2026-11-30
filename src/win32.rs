@@ -1223,6 +1223,43 @@ pub fn set_window_composition_accent(hwnd: HWND, state: u32, flags: u32, abgr_co
     }
 }
 
+/// Configures the low-GPU hardware DWM composition backdrop (or disables it for 0% GPU Pure Clear)
+/// and clears/updates the rounded backdrop region safely so unblurred popups never paint artifacts.
+pub fn sync_rounded_glass_backdrop(
+    backdrop_hwnd: HWND,
+    bw: i32,
+    bh: i32,
+    radius: i32,
+    blur_mode: crate::config::GlassBlurMode,
+    dwm_abgr: u32,
+) {
+    unsafe {
+        match blur_mode {
+            crate::config::GlassBlurMode::PureClear => {
+                set_window_composition_accent(backdrop_hwnd, ACCENT_DISABLED, 0, 0);
+                // Empty region occupies 0x0 pixels so 0% DWM GPU blur work is performed
+                let rgn = CreateRoundRectRgn(0, 0, 0, 0, 0, 0);
+                SetWindowRgn(backdrop_hwnd, rgn, TRUE);
+            }
+            crate::config::GlassBlurMode::SoftBlur => {
+                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
+                SetWindowRgn(backdrop_hwnd, rgn, TRUE);
+                set_window_composition_accent(backdrop_hwnd, ACCENT_ENABLE_BLURBEHIND, 0, 0);
+            }
+            crate::config::GlassBlurMode::Acrylic => {
+                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
+                SetWindowRgn(backdrop_hwnd, rgn, TRUE);
+                set_window_composition_accent(
+                    backdrop_hwnd,
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    0,
+                    dwm_abgr,
+                );
+            }
+        }
+    }
+}
+
 pub fn is_internet_connected() -> bool {
     unsafe {
         if let Some(f) = dyn_api().inet_connected {
@@ -1950,6 +1987,7 @@ pub fn restore_work_area_if_modified() {
     }
 }
 
+#[allow(dead_code)]
 pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
     if !hwnd.is_null() {
         dwm_set_attr_u32(

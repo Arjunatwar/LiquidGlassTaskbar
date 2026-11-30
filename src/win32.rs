@@ -476,13 +476,18 @@ pub const VK_A: u16 = 0x41;
 pub const VK_D: u16 = 0x44;
 pub const VK_N: u16 = 0x4E;
 pub const VK_S: u16 = 0x53;
+pub const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+pub const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+pub const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
 
 pub const DWMWA_NCRENDERING_POLICY: u32 = 2;
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 pub const DWMWA_CLOAKED: u32 = 14;
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 pub const DWMWA_BORDER_COLOR: u32 = 34;
 pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+pub const PW_RENDERFULLCONTENT: u32 = 2;
 
 pub const DWMNCRP_DISABLED: u32 = 1;
 pub const DWMWCP_DONOTROUND: u32 = 1;
@@ -503,6 +508,7 @@ pub const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 pub const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 pub const EVENT_OBJECT_SHOW: u32 = 0x8002;
 pub const EVENT_OBJECT_HIDE: u32 = 0x8003;
+pub const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 pub const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
@@ -821,6 +827,7 @@ extern "system" {
     pub fn MessageBeep(uType: u32) -> BOOL;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn LockWorkStation() -> BOOL;
+    pub fn PrintWindow(hWnd: HWND, hdcBlt: HDC, nFlags: u32) -> BOOL;
     pub fn SystemParametersInfoW(
         uiAction: u32,
         uiParam: u32,
@@ -1233,6 +1240,13 @@ pub struct GdipApi {
     pub create_pen2: unsafe extern "system" fn(*mut GpBrush, f32, i32, *mut *mut GpPen) -> GpStatus,
     pub delete_pen: unsafe extern "system" fn(*mut GpPen) -> GpStatus,
     pub fill_path: unsafe extern "system" fn(*mut GpGraphics, *mut GpBrush, *mut GpPath) -> GpStatus,
+    pub fill_polygon: unsafe extern "system" fn(
+        *mut GpGraphics,
+        *mut GpBrush,
+        *const PointF,
+        i32,
+        i32,
+    ) -> GpStatus,
     pub draw_path: unsafe extern "system" fn(*mut GpGraphics, *mut GpPen, *mut GpPath) -> GpStatus,
     pub fill_rect:
         unsafe extern "system" fn(*mut GpGraphics, *mut GpBrush, f32, f32, f32, f32) -> GpStatus,
@@ -1339,6 +1353,7 @@ pub fn gdip() -> &'static GdipApi {
             create_pen2: gp!("GdipCreatePen2"),
             delete_pen: gp!("GdipDeletePen"),
             fill_path: gp!("GdipFillPath"),
+            fill_polygon: gp!("GdipFillPolygon"),
             draw_path: gp!("GdipDrawPath"),
             fill_rect: gp!("GdipFillRectangle"),
             draw_line: gp!("GdipDrawLine"),
@@ -1818,18 +1833,53 @@ pub fn mark_work_area_modified(modified: bool) {
 
 pub fn set_system_work_area_fast(mut r: RECT) -> bool {
     unsafe {
-        if SystemParametersInfoW(
+        // NOTE: Intentionally pass fWinIni=0 (NO SPIF_SENDCHANGE / HWND_BROADCAST) because
+        // broadcasting WM_SETTINGCHANGE wakes Windows 11 Shell_TrayWnd which immediately
+        // reclaims [0,0,W,H-60] ~100ms later, causing maximized windows to ping-pong sizes.
+        SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
             &mut r as *mut RECT as *mut c_void,
             0,
         ) != 0
-        {
-            SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0);
-            true
-        } else {
-            false
-        }
+    }
+}
+
+unsafe extern "system" fn notify_app_win_proc(hwnd: HWND, own_pid: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 || dwm_is_cloaked(hwnd) {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != 0 && pid == own_pid as u32 {
+        return TRUE;
+    }
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    let name = from_wide_slice(&cls[..len.max(0) as usize]);
+    if matches!(
+        name.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "EdgeUiInputTopWndClass"
+            | "#32768"
+            | "tooltips_class32"
+    ) {
+        return TRUE;
+    }
+    PostMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0);
+    TRUE
+}
+
+pub fn notify_non_shell_windows_work_area() {
+    unsafe {
+        let own_pid = std::process::id() as LPARAM;
+        EnumWindows(notify_app_win_proc, own_pid);
     }
 }
 
@@ -1838,7 +1888,19 @@ pub fn restore_work_area_if_modified() {
         return;
     }
     if let Some(orig) = get_original_work_area_rect() {
-        set_system_work_area_fast(orig);
+        if set_system_work_area_fast(orig) {
+            notify_non_shell_windows_work_area();
+        }
+    }
+}
+
+pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    if !hwnd.is_null() {
+        dwm_set_attr_u32(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            if disabled { 1 } else { 0 },
+        );
     }
 }
 
@@ -1949,12 +2011,14 @@ pub fn rollback_windows_settings(
     if let Some(wa) = original_work_area {
         if wa[2] > wa[0] && wa[3] > wa[1] {
             WORK_AREA_MODIFIED_BY_US.store(false, Ordering::SeqCst);
-            set_system_work_area_fast(RECT {
+            if set_system_work_area_fast(RECT {
                 left: wa[0],
                 top: wa[1],
                 right: wa[2],
                 bottom: wa[3],
-            });
+            }) {
+                notify_non_shell_windows_work_area();
+            }
         }
     } else {
         restore_work_area_if_modified();
@@ -2085,7 +2149,7 @@ pub fn set_autostart(enable: bool) {
         if RegOpenKeyExW(HKEY_CURRENT_USER, wkey.as_ptr(), 0, KEY_WRITE, &mut hkey) == 0 {
             if enable {
                 if let Ok(exe) = std::env::current_exe() {
-                    let cmd = format!("\"{}\"", exe.display());
+                    let cmd = format!("\"{}\" --autostart", exe.display());
                     let wcmd = to_wide(&cmd);
                     RegSetValueExW(
                         hkey,
@@ -2100,6 +2164,19 @@ pub fn set_autostart(enable: bool) {
                 RegDeleteValueW(hkey, wname.as_ptr());
             }
             RegCloseKey(hkey);
+        }
+    }
+}
+
+/// Automatically migrates legacy Run entries lacking `--autostart` so Studio never
+/// pops open unexpectedly on Windows sign-in for existing users.
+pub fn ensure_autostart_flag_migrated() {
+    if let Some(existing) = get_registry_string(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        "LiquidGlassTaskbar",
+    ) {
+        if !existing.contains("--autostart") {
+            set_autostart(true);
         }
     }
 }

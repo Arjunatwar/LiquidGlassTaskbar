@@ -1,5 +1,5 @@
 use crate::apps::primary_monitor_rects;
-use crate::config::{AppConfig, DockSize, GlassMaterial, TaskbarStyle};
+use crate::config::{AppConfig, DockSize, GlassMaterial, GlassQuality, TaskbarStyle, WindowAnimStyle};
 use crate::glass::{
     argb, create_round_rect_path, draw_round_rect, draw_studio_gear_icon, draw_text,
     fill_round_rect, GpBrushGuard, GpFontGuard,
@@ -20,9 +20,12 @@ pub enum StudioAction {
     QuitRestore,
     SetStyle(TaskbarStyle),
     SetMaterial(GlassMaterial),
+    SetGlassQuality(GlassQuality),
     SetDockSize(DockSize),
     SetMagnification(u8), // 0=Off, 1=Subtle, 2=Mac Pro
+    SetWindowAnim(WindowAnimStyle),
     ToggleAvoidOverlap,
+    ToggleAutoHideDock,
     ToggleFullscreenAutoHide,
     ToggleStatusPill,
     ToggleNativeCenter,
@@ -142,9 +145,9 @@ impl StudioWindow {
             studio.scale = window_dpi_scale(hwnd);
             let s = studio.scale;
             studio.width = (880.0 * s).round() as i32;
-            studio.height = (608.0 * s).round() as i32;
+            studio.height = (654.0 * s).round() as i32;
             let x = mon.left + ((mon.right - mon.left) - studio.width) / 2;
-            let y = mon.top + ((mon.bottom - mon.top) - studio.height) / 2 - (20.0 * s) as i32;
+            let y = mon.top + ((mon.bottom - mon.top) - studio.height) / 2 - (16.0 * s) as i32;
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -168,8 +171,9 @@ impl StudioWindow {
                 },
             );
 
+            // Always install tray icon even when launched silently at Windows startup
+            studio.install_tray_icon();
             if show_on_start {
-                studio.install_tray_icon();
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 InvalidateRect(hwnd, std::ptr::null(), FALSE);
             }
@@ -297,7 +301,7 @@ impl StudioWindow {
     pub fn render_preview_bmp(&mut self, cfg: &AppConfig, path: &str) {
         self.scale = 1.25;
         let w = (880.0 * self.scale).round() as i32;
-        let h = (608.0 * self.scale).round() as i32;
+        let h = (654.0 * self.scale).round() as i32;
         unsafe {
             if self.ensure_dib(w, h) {
                 std::ptr::write_bytes(self.bits, 0, (w * h * 4) as usize);
@@ -681,18 +685,66 @@ impl StudioWindow {
             );
         }
 
-        // Section 2: Liquid Glass Material
+        // Section 2: Liquid Glass Material + High Quality Toggle
         draw_text(
             gfx,
             "LIQUID GLASS MATERIAL",
             &sec_font,
             RectF {
                 X: 24.0 * s,
-                Y: 244.0 * s,
-                Width: w - 48.0 * s,
-                Height: 20.0 * s,
+                Y: 242.0 * s,
+                Width: 260.0 * s,
+                Height: 22.0 * s,
             },
             argb(185, 200, 218, 248),
+        );
+        let q_lbl = GpFontGuard::new(
+            "Segoe UI Variable Text",
+            11.0 * s,
+            false,
+            STRING_ALIGNMENT_FAR,
+            STRING_ALIGNMENT_CENTER,
+            false,
+        );
+        draw_text(
+            gfx,
+            "Glass Shader:",
+            &q_lbl,
+            RectF {
+                X: w - 340.0 * s,
+                Y: 240.0 * s,
+                Width: 100.0 * s,
+                Height: 24.0 * s,
+            },
+            argb(190, 200, 218, 248),
+        );
+        self.draw_pill_btn(
+            gfx,
+            RectF {
+                X: w - 234.0 * s,
+                Y: 239.0 * s,
+                Width: 96.0 * s,
+                Height: 24.0 * s,
+            },
+            "Standard",
+            cfg.glass_quality == GlassQuality::Standard,
+            false,
+            hovered,
+            StudioAction::SetGlassQuality(GlassQuality::Standard),
+        );
+        self.draw_pill_btn(
+            gfx,
+            RectF {
+                X: w - 132.0 * s,
+                Y: 239.0 * s,
+                Width: 108.0 * s,
+                Height: 24.0 * s,
+            },
+            "High Quality",
+            cfg.glass_quality == GlassQuality::High,
+            false,
+            hovered,
+            StudioAction::SetGlassQuality(GlassQuality::High),
         );
 
         let mats = [
@@ -828,8 +880,8 @@ impl StudioWindow {
         }
 
         // Section 3: Fine-Tune Controls Panel
-        let panel_y = 336.0 * s;
-        let panel_h = 220.0 * s;
+        let panel_y = 334.0 * s;
+        let panel_h = 274.0 * s;
         let col_w = (w - 48.0 * s - gap) * 0.5;
         for col_x in [24.0 * s, 24.0 * s + col_w + gap] {
             fill_round_rect(
@@ -853,12 +905,12 @@ impl StudioWindow {
             );
         }
 
-        // Left Column: Dock Size + Hover Magnification + Action & Rollback Grid
+        // Left Column: Dock Size + Hover Magnification + Mac Window Animations + Action Grid
         let lx = 40.0 * s;
         let lw = col_w - 32.0 * s;
         let lbl_font = GpFontGuard::new(
             "Segoe UI Variable Text",
-            12.0 * s,
+            11.8 * s,
             true,
             STRING_ALIGNMENT_NEAR,
             STRING_ALIGNMENT_CENTER,
@@ -872,7 +924,7 @@ impl StudioWindow {
                 X: lx,
                 Y: panel_y + 10.0 * s,
                 Width: lw,
-                Height: 20.0 * s,
+                Height: 18.0 * s,
             },
             argb(235, 238, 246, 255),
         );
@@ -884,9 +936,9 @@ impl StudioWindow {
         {
             let r = RectF {
                 X: lx + i as f32 * (seg_w + 6.0 * s),
-                Y: panel_y + 32.0 * s,
+                Y: panel_y + 30.0 * s,
                 Width: seg_w,
-                Height: 28.0 * s,
+                Height: 27.0 * s,
             };
             self.draw_pill_btn(
                 gfx,
@@ -905,9 +957,9 @@ impl StudioWindow {
             &lbl_font,
             RectF {
                 X: lx,
-                Y: panel_y + 68.0 * s,
+                Y: panel_y + 64.0 * s,
                 Width: lw,
-                Height: 20.0 * s,
+                Height: 18.0 * s,
             },
             argb(235, 238, 246, 255),
         );
@@ -923,9 +975,9 @@ impl StudioWindow {
         for (i, (val, label, active)) in mag_opts.iter().enumerate() {
             let r = RectF {
                 X: lx + i as f32 * (seg_w + 6.0 * s),
-                Y: panel_y + 90.0 * s,
+                Y: panel_y + 84.0 * s,
                 Width: seg_w,
-                Height: 28.0 * s,
+                Height: 27.0 * s,
             };
             self.draw_pill_btn(
                 gfx,
@@ -938,14 +990,47 @@ impl StudioWindow {
             );
         }
 
+        draw_text(
+            gfx,
+            "Mac Window Animations (Minimize / Maximize)",
+            &lbl_font,
+            RectF {
+                X: lx,
+                Y: panel_y + 118.0 * s,
+                Width: lw,
+                Height: 18.0 * s,
+            },
+            argb(235, 238, 246, 255),
+        );
+        for (i, wa) in [WindowAnimStyle::Genie, WindowAnimStyle::Scale, WindowAnimStyle::Off]
+            .iter()
+            .enumerate()
+        {
+            let r = RectF {
+                X: lx + i as f32 * (seg_w + 6.0 * s),
+                Y: panel_y + 138.0 * s,
+                Width: seg_w,
+                Height: 27.0 * s,
+            };
+            self.draw_pill_btn(
+                gfx,
+                r,
+                wa.label(),
+                cfg.window_anim == *wa,
+                false,
+                hovered,
+                StudioAction::SetWindowAnim(*wa),
+            );
+        }
+
         let act_w = (lw - 8.0 * s) * 0.5;
         self.draw_pill_btn(
             gfx,
             RectF {
                 X: lx,
-                Y: panel_y + 132.0 * s,
+                Y: panel_y + 180.0 * s,
                 Width: act_w,
-                Height: 32.0 * s,
+                Height: 33.0 * s,
             },
             "Open App Drawer",
             false,
@@ -957,9 +1042,9 @@ impl StudioWindow {
             gfx,
             RectF {
                 X: lx + act_w + 8.0 * s,
-                Y: panel_y + 132.0 * s,
+                Y: panel_y + 180.0 * s,
                 Width: act_w,
-                Height: 32.0 * s,
+                Height: 33.0 * s,
             },
             "Reset Pinned Apps",
             false,
@@ -977,9 +1062,9 @@ impl StudioWindow {
             gfx,
             RectF {
                 X: lx,
-                Y: panel_y + 172.0 * s,
+                Y: panel_y + 222.0 * s,
                 Width: act_w,
-                Height: 34.0 * s,
+                Height: 35.0 * s,
             },
             &undo_lbl,
             false,
@@ -991,9 +1076,9 @@ impl StudioWindow {
             gfx,
             RectF {
                 X: lx + act_w + 8.0 * s,
-                Y: panel_y + 172.0 * s,
+                Y: panel_y + 222.0 * s,
                 Width: act_w,
-                Height: 34.0 * s,
+                Height: 35.0 * s,
             },
             "Rollback to Stock",
             false,
@@ -1002,15 +1087,21 @@ impl StudioWindow {
             StudioAction::RollbackAll,
         );
 
-        // Right Column: Toggle Switches
+        // Right Column: 6 Toggle Switches (evenly spaced within 274*s)
         let rx = 24.0 * s + col_w + gap + 16.0 * s;
         let rw = col_w - 32.0 * s;
         let toggles = [
             (
-                "Reserve Screen Space",
-                "Keeps open windows above floating dock",
+                "Reserve Screen Space (Fixed)",
+                "Fixed dock zone stops maximized window resizes",
                 cfg.avoid_window_overlap,
                 StudioAction::ToggleAvoidOverlap,
+            ),
+            (
+                "Smart Auto-Hide Dock",
+                "Slides offscreen until cursor touches bottom",
+                cfg.auto_hide_always,
+                StudioAction::ToggleAutoHideDock,
             ),
             (
                 "Auto-Hide on Fullscreen",
@@ -1032,14 +1123,14 @@ impl StudioWindow {
             ),
             (
                 "Launch at Windows Startup",
-                "Starts customized taskbar on sign-in",
+                "Starts taskbar silently in tray on sign-in",
                 is_autostart_enabled(),
                 StudioAction::ToggleAutostart,
             ),
         ];
 
         for (i, (title, sub, on, action)) in toggles.iter().enumerate() {
-            let ty = panel_y + 10.0 * s + i as f32 * 40.5 * s;
+            let ty = panel_y + 10.0 * s + i as f32 * 42.5 * s;
             let row_rect = RectF {
                 X: rx,
                 Y: ty,

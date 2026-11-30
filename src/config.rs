@@ -125,6 +125,43 @@ pub struct GlassPalette {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassQuality {
+    Standard,
+    High,
+}
+
+#[allow(dead_code)]
+impl GlassQuality {
+    pub fn is_high(&self) -> bool {
+        matches!(self, GlassQuality::High)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GlassQuality::Standard => "Standard",
+            GlassQuality::High => "High Quality",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowAnimStyle {
+    Genie,
+    Scale,
+    Off,
+}
+
+impl WindowAnimStyle {
+    pub fn label(&self) -> &'static str {
+        match self {
+            WindowAnimStyle::Genie => "Genie",
+            WindowAnimStyle::Scale => "Scale",
+            WindowAnimStyle::Off => "Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DockSize {
     Compact,
     Balanced,
@@ -135,17 +172,23 @@ impl DockSize {
     pub fn icon_px(&self) -> i32 {
         match self {
             DockSize::Compact => 36,
-            DockSize::Balanced => 42,
-            DockSize::Large => 48,
+            DockSize::Balanced => 40,
+            DockSize::Large => 46,
         }
     }
 
     pub fn bar_height(&self) -> i32 {
         match self {
-            DockSize::Compact => 54,
-            DockSize::Balanced => 62,
-            DockSize::Large => 70,
+            DockSize::Compact => 52,
+            DockSize::Balanced => 58,
+            DockSize::Large => 64,
         }
+    }
+
+    /// Fixed logical-dp bottom reservation zone so maximized windows never change size
+    /// between styles, hover animations, or dock icon sizes.
+    pub fn fixed_reserve_dp() -> f32 {
+        74.0
     }
 
     pub fn label(&self) -> &'static str {
@@ -169,10 +212,22 @@ fn default_true() -> bool {
     true
 }
 
+fn default_glass_quality() -> GlassQuality {
+    GlassQuality::High
+}
+
+fn default_window_anim() -> WindowAnimStyle {
+    WindowAnimStyle::Genie
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub style: TaskbarStyle,
     pub material: GlassMaterial,
+    #[serde(default = "default_glass_quality")]
+    pub glass_quality: GlassQuality,
+    #[serde(default = "default_window_anim")]
+    pub window_anim: WindowAnimStyle,
     pub dock_size: DockSize,
     pub magnification: f32, // 0.0 (off), 0.22 (subtle), 0.36 (mac pro)
     pub auto_hide_fullscreen: bool,
@@ -189,6 +244,8 @@ impl Default for AppConfig {
         Self {
             style: TaskbarStyle::Mac,
             material: GlassMaterial::Crystal,
+            glass_quality: GlassQuality::High,
+            window_anim: WindowAnimStyle::Genie,
             dock_size: DockSize::Balanced,
             magnification: 0.28,
             auto_hide_fullscreen: true,

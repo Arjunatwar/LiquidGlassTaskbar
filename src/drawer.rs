@@ -1,5 +1,5 @@
 use crate::apps::{launch_app, normalize_app_id, IconBitmap, IconCache, InstalledApp};
-use crate::config::{AppConfig, GlassMaterial, PinnedApp, TaskbarStyle};
+use crate::config::{AppConfig, GlassMaterial, GlassQuality, PinnedApp, TaskbarStyle};
 use crate::glass::{
     argb, draw_app_icon, draw_round_rect, draw_search_icon, draw_text, fill_round_rect,
     GpFontGuard, LayeredSurface,
@@ -33,6 +33,7 @@ pub struct AppDrawer {
     open_anim: f32,
     anim_running: bool,
     material: GlassMaterial,
+    quality: GlassQuality,
     style: TaskbarStyle,
     notify_hwnd: HWND,
     pinned_ids: Vec<String>,
@@ -59,6 +60,7 @@ impl AppDrawer {
             open_anim: 1.0,
             anim_running: false,
             material: GlassMaterial::Crystal,
+            quality: GlassQuality::High,
             style: TaskbarStyle::Android,
             notify_hwnd,
             pinned_ids: Vec::new(),
@@ -170,6 +172,7 @@ impl AppDrawer {
             return;
         }
         self.material = cfg.material;
+        self.quality = cfg.glass_quality;
         self.style = cfg.style;
         self.pinned_ids = cfg.pinned_apps.iter().map(|p| p.id.clone()).collect();
         self.query.clear();
@@ -196,10 +199,10 @@ impl AppDrawer {
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 2,
-                self.win_y + self.pad as i32 + 2,
-                pill_w.round() as i32 - 4,
-                pill_h.round() as i32 - 4,
+                self.win_x + self.pad as i32 + 3,
+                self.win_y + self.pad as i32 + 3,
+                pill_w.round() as i32 - 6,
+                pill_h.round() as i32 - 6,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             SetWindowPos(
@@ -246,10 +249,10 @@ impl AppDrawer {
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 2,
-                self.win_y + dy + self.pad as i32 + 2,
-                (pw - 4).max(10),
-                (ph - 4).max(10),
+                self.win_x + self.pad as i32 + 3,
+                self.win_y + dy + self.pad as i32 + 3,
+                (pw - 6).max(10),
+                (ph - 6).max(10),
                 SWP_NOACTIVATE,
             );
         }
@@ -263,6 +266,7 @@ impl AppDrawer {
 
     pub fn render_preview_bmp(&mut self, cfg: &AppConfig, icons: &mut IconCache, path: &str) {
         self.material = cfg.material;
+        self.quality = cfg.glass_quality;
         self.style = cfg.style;
         self.pinned_ids = cfg.pinned_apps.iter().map(|p| p.id.clone()).collect();
         self.scale = 1.25;
@@ -281,9 +285,9 @@ impl AppDrawer {
     }
 
     fn sync_backdrop(&self, pill_w: i32, pill_h: i32) {
-        let bw = (pill_w - 4).max(10);
-        let bh = (pill_h - 4).max(10);
-        let radius = (26.0 * self.scale).round() as i32;
+        let bw = (pill_w - 6).max(10);
+        let bh = (pill_h - 6).max(10);
+        let radius = (23.5 * self.scale).round().max(4.0) as i32;
         let palette = self.material.glass_colors();
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
@@ -314,9 +318,9 @@ impl AppDrawer {
         let pill_w = self.win_w as f32 - self.pad * 2.0;
         let pill_h = self.win_h as f32 - self.pad * 2.0;
         let gx = self.pad + 22.0 * s;
-        let gy = self.pad + 84.0 * s;
+        let gy = self.pad + 68.0 * s;
         let gw = pill_w - 44.0 * s;
-        let gh = pill_h - 108.0 * s;
+        let gh = pill_h - 88.0 * s;
         let cell_w = gw / COLS as f32;
         let cell_h = 92.0 * s;
         let visible_rows = (gh / cell_h).floor().max(1.0) as usize;
@@ -375,12 +379,13 @@ impl AppDrawer {
         let total_count = self.filtered.len();
         let scroll_row = self.scroll_row;
 
-        self.surface.render_with_cached_pill(
+        self.surface.render_with_cached_pill_q(
             self.win_w,
             self.win_h,
             pill_rect,
             radius,
             self.material,
+            self.quality,
             self.style,
             s,
             None,
@@ -401,24 +406,24 @@ impl AppDrawer {
                     RectF {
                         X: self.pad + 24.0 * s,
                         Y: self.pad + 18.0 * s,
-                        Width: 160.0 * s,
+                        Width: 132.0 * s,
                         Height: 28.0 * s,
                     },
                     palette.text_primary,
                 );
 
-                // Search bar pill
-                let sx = self.pad + 170.0 * s;
-                let sy = self.pad + 16.0 * s;
-                let sw = pill_w - 280.0 * s;
-                let sh = 36.0 * s;
+                // Search bar pill (aligned symmetrically between Title and Hint)
+                let sx = self.pad + 152.0 * s;
+                let sy = self.pad + 15.0 * s;
+                let sw = (pill_w - 376.0 * s).max(160.0 * s);
+                let sh = 34.0 * s;
                 fill_round_rect(gfx, sx, sy, sw, sh, sh * 0.5, argb(46, 255, 255, 255));
                 draw_round_rect(gfx, sx, sy, sw, sh, sh * 0.5, argb(120, 255, 255, 255), 1.0 * s);
-                draw_search_icon(gfx, sx + 10.0 * s, sy + 8.0 * s, 20.0 * s);
+                draw_search_icon(gfx, sx + 10.0 * s, sy + 7.0 * s, 20.0 * s);
 
                 let search_font = GpFontGuard::new(
                     "Segoe UI Variable Text",
-                    13.5 * s,
+                    13.0 * s,
                     false,
                     STRING_ALIGNMENT_NEAR,
                     STRING_ALIGNMENT_CENTER,
@@ -442,10 +447,10 @@ impl AppDrawer {
                     scol,
                 );
 
-                // Subtle hint right side
+                // Inline right count/hint pill
                 let hint_font = GpFontGuard::new(
                     "Segoe UI Variable Text",
-                    11.0 * s,
+                    10.6 * s,
                     false,
                     STRING_ALIGNMENT_FAR,
                     STRING_ALIGNMENT_CENTER,
@@ -456,10 +461,10 @@ impl AppDrawer {
                     &format!("{} apps • Right-click to Pin", total_count),
                     &hint_font,
                     RectF {
-                        X: self.pad + pill_w - 220.0 * s,
-                        Y: self.pad + 60.0 * s,
-                        Width: 196.0 * s,
-                        Height: 18.0 * s,
+                        X: self.pad + pill_w - 216.0 * s,
+                        Y: sy,
+                        Width: 192.0 * s,
+                        Height: sh,
                     },
                     palette.text_secondary,
                 );

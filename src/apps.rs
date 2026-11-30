@@ -1030,6 +1030,7 @@ pub fn launch_app(target: &str, is_aumid: bool) {
     }
 }
 
+#[allow(dead_code)]
 pub fn focus_or_toggle_window(entry: &DockAppEntry) {
     if entry.windows.is_empty() {
         launch_app(&entry.target, entry.is_aumid);
@@ -1110,14 +1111,19 @@ pub fn is_fullscreen_active_on_monitor(mon_rect: RECT, own_hwnds: &[HWND]) -> bo
         ) {
             return false;
         }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if IsZoomed(fg) != 0 && (style & WS_CAPTION) == WS_CAPTION {
+            return false;
+        }
         let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr) == 0 {
             return false;
         }
-        wr.left <= mon_rect.left
-            && wr.top <= mon_rect.top
-            && wr.right >= mon_rect.right
-            && wr.bottom >= mon_rect.bottom
+        let vis = dwm_extended_frame_bounds(fg).unwrap_or(wr);
+        vis.left <= mon_rect.left
+            && vis.top <= mon_rect.top
+            && vis.right >= mon_rect.right
+            && vis.bottom >= mon_rect.bottom
     }
 }
 

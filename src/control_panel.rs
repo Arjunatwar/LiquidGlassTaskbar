@@ -2,7 +2,8 @@ use crate::apps::SystemStatus;
 use crate::config::{AppConfig, DockSize, GlassMaterial, TaskbarStyle};
 use crate::glass::{
     argb, draw_glyph_audio_device, draw_glyph_back, draw_glyph_bluetooth,
-    draw_glyph_brightness, draw_glyph_chevron, draw_glyph_lock, draw_glyph_snip,
+    draw_glyph_brightness, draw_glyph_chevron, draw_glyph_dock_bar, draw_glyph_fullscreen,
+    draw_glyph_lock, draw_glyph_media, draw_glyph_palette, draw_glyph_prism, draw_glyph_snip,
     draw_glyph_sparkles, draw_glyph_speaker, draw_glyph_wifi, draw_round_rect, draw_text,
     draw_win_taskview_icon, fill_round_rect, GpFontGuard, LayeredSurface,
 };
@@ -39,12 +40,16 @@ pub enum ControlAction {
     OpenDisplaySettings,
     CycleMaterial,
     CycleStyle,
+    ToggleGlassQuality,
     SetDockSize(DockSize),
     ToggleAutoHideFullscreen,
     ToggleMute,
     SetVolume(f32),
     SetBrightness(f32),
     SetMagnification(f32),
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     ScreenSnip,
     NotificationCenter,
     TaskView,
@@ -292,11 +297,11 @@ impl ControlPanel {
                 let has_bri = self.status.brightness_pct.is_some();
                 match cfg.style {
                     TaskbarStyle::Mac => {
-                        let ph = if has_bri { 452.0 * s } else { 384.0 * s };
+                        let ph = if has_bri { 498.0 * s } else { 430.0 * s };
                         (356.0 * s, ph)
                     }
                     _ => {
-                        let ph = if has_bri { 464.0 * s } else { 408.0 * s };
+                        let ph = if has_bri { 480.0 * s } else { 426.0 * s };
                         (388.0 * s, ph)
                     }
                 }
@@ -349,10 +354,10 @@ impl ControlPanel {
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 2,
-                self.win_y + self.pad as i32 + 2,
-                (pw - 4).max(10),
-                (ph - 4).max(10),
+                self.win_x + self.pad as i32 + 3,
+                self.win_y + self.pad as i32 + 3,
+                (pw - 6).max(10),
+                (ph - 6).max(10),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             SetWindowPos(
@@ -382,11 +387,11 @@ impl ControlPanel {
     }
 
     fn sync_backdrop(&self, pill_w: i32, pill_h: i32) {
-        let bw = (pill_w - 4).max(10);
-        let bh = (pill_h - 4).max(10);
+        let bw = (pill_w - 6).max(10);
+        let bh = (pill_h - 6).max(10);
         let r = match self.style {
-            TaskbarStyle::Mac => (24.0 * self.scale).round() as i32,
-            _ => (28.0 * self.scale).round() as i32,
+            TaskbarStyle::Mac => (21.5 * self.scale).round().max(4.0) as i32,
+            _ => (25.5 * self.scale).round().max(4.0) as i32,
         };
         let palette = self.material.glass_colors();
         unsafe {
@@ -442,10 +447,10 @@ impl ControlPanel {
             SetWindowPos(
                 self.backdrop_hwnd,
                 HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 2,
-                self.win_y + dy + self.pad as i32 + 2,
-                (pw - 4).max(10),
-                (ph - 4).max(10),
+                self.win_x + self.pad as i32 + 3,
+                self.win_y + dy + self.pad as i32 + 3,
+                (pw - 6).max(10),
+                (ph - 6).max(10),
                 SWP_NOACTIVATE,
             );
         }
@@ -483,12 +488,13 @@ impl ControlPanel {
         let material = cfg.material;
         let page = self.page;
 
-        self.surface.render_with_cached_pill(
+        self.surface.render_with_cached_pill_q(
             self.win_w,
             self.win_h,
             pill_rect,
             radius,
             material,
+            cfg.glass_quality,
             style,
             s,
             None,
@@ -1093,6 +1099,89 @@ unsafe fn draw_mac_control_center(
     );
     cur_y += 58.0 * s + gap;
 
+    // Media Controls + HQ Liquid Glass Strip
+    let media_w = (inner_w - gap) * 0.66;
+    let hq_w = inner_w - gap - media_w;
+    let media_h = 36.0 * s;
+    draw_subcard(gfx, x0, cur_y, media_w, media_h, 14.0 * s, false, false);
+    let slot_mw = media_w / 3.0;
+    for (mi, (mkind, mact)) in [
+        (0u8, ControlAction::MediaPrev),
+        (1u8, ControlAction::MediaPlayPause),
+        (2u8, ControlAction::MediaNext),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mr = RectF {
+            X: x0 + mi as f32 * slot_mw + 3.0 * s,
+            Y: cur_y + 3.0 * s,
+            Width: slot_mw - 6.0 * s,
+            Height: media_h - 6.0 * s,
+        };
+        let midx = zones.len();
+        zones.push(CpZone {
+            rect: mr,
+            action: *mact,
+            slider_kind: None,
+        });
+        if hovered == Some(midx) {
+            fill_round_rect(
+                gfx,
+                mr.X,
+                mr.Y,
+                mr.Width,
+                mr.Height,
+                11.0 * s,
+                argb(46, 255, 255, 255),
+            );
+        }
+        draw_glyph_media(
+            gfx,
+            mr.X + mr.Width * 0.5,
+            mr.Y + mr.Height * 0.5,
+            s * 0.92,
+            *mkind,
+            palette.text_primary,
+        );
+    }
+
+    let hq_x = x0 + media_w + gap;
+    let hq_r = RectF {
+        X: hq_x,
+        Y: cur_y,
+        Width: hq_w,
+        Height: media_h,
+    };
+    let hq_idx = zones.len();
+    zones.push(CpZone {
+        rect: hq_r,
+        action: ControlAction::ToggleGlassQuality,
+        slider_kind: None,
+    });
+    let hq_on = cfg.glass_quality.is_high();
+    draw_subcard(gfx, hq_x, cur_y, hq_w, media_h, 14.0 * s, hovered == Some(hq_idx), hq_on);
+    let hqf = GpFontGuard::new(
+        "Segoe UI Variable Text",
+        10.5 * s,
+        true,
+        STRING_ALIGNMENT_CENTER,
+        STRING_ALIGNMENT_CENTER,
+        false,
+    );
+    draw_text(
+        gfx,
+        if hq_on { "HQ Glass" } else { "Std Glass" },
+        &hqf,
+        hq_r,
+        if hq_on {
+            argb(255, 10, 16, 30)
+        } else {
+            palette.text_primary
+        },
+    );
+    cur_y += media_h + gap;
+
     // Bottom Quick Strip
     let btn_w = (inner_w - gap * 2.0) / 3.0;
     let bot_items = [
@@ -1184,8 +1273,7 @@ unsafe fn draw_mac_slider_card(
         argb(200, 224, 236, 255),
     );
 
-    let has_left_glyph = slider_kind == 1 || slider_kind == 3;
-    let track_x = if has_left_glyph { x + 38.0 * s } else { x + 12.0 * s };
+    let track_x = x + 38.0 * s;
     let track_w = x + w - 12.0 * s - track_x;
     let track_h = 20.0 * s;
     let track_y = y + 28.0 * s;
@@ -1229,6 +1317,14 @@ unsafe fn draw_mac_slider_card(
             track_y + track_h * 0.5,
             s * 0.88,
             argb(245, 255, 236, 168),
+        );
+    } else {
+        draw_glyph_prism(
+            gfx,
+            x + 20.0 * s,
+            track_y + track_h * 0.5,
+            s * 0.85,
+            argb(245, 160, 224, 255),
         );
     }
 
@@ -1577,7 +1673,9 @@ unsafe fn draw_android_control_shade(
         match icon_k {
             0 => draw_glyph_wifi(gfx, icx, icy, s * 0.9, fg_col),
             1 => draw_glyph_bluetooth(gfx, icx, icy, s * 0.9, fg_col),
-            2 | 3 | 4 => draw_glyph_sparkles(gfx, icx, icy, s * 0.85, fg_col),
+            2 => draw_glyph_palette(gfx, icx, icy, s * 0.88, fg_col),
+            3 => draw_glyph_dock_bar(gfx, icx, icy, s * 0.88, fg_col),
+            4 => draw_glyph_fullscreen(gfx, icx, icy, s * 0.88, fg_col),
             _ => draw_glyph_snip(gfx, icx, icy, s * 0.9, fg_col),
         }
 
@@ -1633,8 +1731,90 @@ unsafe fn draw_android_control_shade(
         }
     }
 
+    // Media Controls + HQ Glass Toggle Strip
+    let med_y = grid_y + 3.0 * (tile_h + gap) + 2.0 * s;
+    let med_h = 34.0 * s;
+    let media_w = (inner_w - gap) * 0.65;
+    let hq_w = inner_w - gap - media_w;
+    draw_subcard(gfx, x0, med_y, media_w, med_h, 17.0 * s, false, false);
+    let slot_mw = media_w / 3.0;
+    for (mi, (mkind, mact)) in [
+        (0u8, ControlAction::MediaPrev),
+        (1u8, ControlAction::MediaPlayPause),
+        (2u8, ControlAction::MediaNext),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mr = RectF {
+            X: x0 + mi as f32 * slot_mw + 3.0 * s,
+            Y: med_y + 3.0 * s,
+            Width: slot_mw - 6.0 * s,
+            Height: med_h - 6.0 * s,
+        };
+        let midx = zones.len();
+        zones.push(CpZone {
+            rect: mr,
+            action: *mact,
+            slider_kind: None,
+        });
+        if hovered == Some(midx) {
+            fill_round_rect(
+                gfx,
+                mr.X,
+                mr.Y,
+                mr.Width,
+                mr.Height,
+                14.0 * s,
+                argb(50, 255, 255, 255),
+            );
+        }
+        draw_glyph_media(
+            gfx,
+            mr.X + mr.Width * 0.5,
+            mr.Y + mr.Height * 0.5,
+            s * 0.92,
+            *mkind,
+            palette.text_primary,
+        );
+    }
+    let hq_x = x0 + media_w + gap;
+    let hq_r = RectF {
+        X: hq_x,
+        Y: med_y,
+        Width: hq_w,
+        Height: med_h,
+    };
+    let hq_idx = zones.len();
+    zones.push(CpZone {
+        rect: hq_r,
+        action: ControlAction::ToggleGlassQuality,
+        slider_kind: None,
+    });
+    let hq_on = cfg.glass_quality.is_high();
+    draw_subcard(gfx, hq_x, med_y, hq_w, med_h, 17.0 * s, hovered == Some(hq_idx), hq_on);
+    let hqf = GpFontGuard::new(
+        "Segoe UI Variable Text",
+        10.5 * s,
+        true,
+        STRING_ALIGNMENT_CENTER,
+        STRING_ALIGNMENT_CENTER,
+        false,
+    );
+    draw_text(
+        gfx,
+        if hq_on { "HQ Glass" } else { "Std Glass" },
+        &hqf,
+        hq_r,
+        if hq_on {
+            argb(255, 10, 16, 30)
+        } else {
+            palette.text_primary
+        },
+    );
+
     // Bottom Dock Size Segmented Strip
-    let seg_y = grid_y + 3.0 * (tile_h + gap) + 4.0 * s;
+    let seg_y = med_y + med_h + 10.0 * s;
     let seg_w = (inner_w - gap * 1.4) / 3.0;
     for (i, ds) in [DockSize::Compact, DockSize::Balanced, DockSize::Large]
         .iter()
@@ -1762,7 +1942,11 @@ unsafe fn draw_android_capsule_slider(
             Width: 56.0 * s,
             Height: h,
         },
-        argb(245, 255, 255, 255),
+        if frac > 0.78 {
+            argb(255, 10, 16, 30)
+        } else {
+            argb(245, 255, 255, 255)
+        },
     );
 }
 

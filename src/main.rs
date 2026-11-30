@@ -9,16 +9,18 @@ mod glass;
 mod studio;
 mod system_hw;
 mod win32;
+mod win_anim;
 
 use apps::{
-    default_pinned_apps, discover_installed_apps, enumerate_live_windows, primary_monitor_rects,
-    IconCache, InstalledApp, SystemStatus,
+    activate_hwnd, default_pinned_apps, discover_installed_apps, enumerate_live_windows,
+    launch_app, primary_monitor_rects, IconCache, InstalledApp, SystemStatus,
 };
-use config::{AppConfig, GlassMaterial, SystemSnapshot, TaskbarStyle};
+use config::{AppConfig, GlassMaterial, GlassQuality, SystemSnapshot, TaskbarStyle, WindowAnimStyle};
 use control_panel::{ControlAction, ControlPage, ControlPanel, CP_FWD_BASE};
 use dock::{
-    DockController, DOCK_FWD_BASE, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK, WM_APP_OPEN_STUDIO,
-    WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER, WM_APP_UNDO_CHANGE,
+    DockController, DOCK_FWD_BASE, WM_APP_DOCK_APP_CLICK, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK,
+    WM_APP_OPEN_STUDIO, WM_APP_SET_STYLE_ID, WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER,
+    WM_APP_TOGGLE_GLASS_QUALITY, WM_APP_UNDO_CHANGE, WM_APP_VOLUME_DELTA,
 };
 use drawer::{AppDrawer, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
 use glass::LayeredSurface;
@@ -28,9 +30,11 @@ use studio::{
 };
 use system_hw::WM_APP_HW_REFRESH;
 use win32::*;
+use win_anim::{WindowAnimator, ANIM_FWD_BASE};
 
 const TIMER_DEBOUNCE_REFRESH: usize = 10;
 const TIMER_STATUS_SYNC: usize = 11;
+const TIMER_AUTO_HIDE_EDGE: usize = 12;
 const WM_APP_WINEVENT_DIRTY: u32 = WM_APP + 40;
 
 static CTRL_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -45,6 +49,7 @@ struct AppState {
     drawer: Box<AppDrawer>,
     control_panel: Box<ControlPanel>,
     studio: Box<StudioWindow>,
+    anim: Box<WindowAnimator>,
     pending_refresh: bool,
 }
 
@@ -77,6 +82,9 @@ unsafe extern "system" fn win_event_proc(
             }
         }
     }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() {
+        return;
+    }
     let ctrl = CTRL_HWND_RAW.load(Ordering::Relaxed) as HWND;
     if !ctrl.is_null() {
         PostMessageW(ctrl, WM_APP_WINEVENT_DIRTY, event as usize, hwnd as isize);
@@ -99,7 +107,7 @@ fn run_self_test() -> i32 {
     let entries = apps::build_dock_entries(&pinned, &live, &mut icons);
     let status = SystemStatus::query();
 
-    // Benchmark offscreen Liquid Glass cached pill render
+    // Benchmark offscreen Liquid Glass cached pill render (Standard + High Quality)
     let mut surf = LayeredSurface::new();
     let pill = RectF {
         X: 16.0,
@@ -107,13 +115,15 @@ fn run_self_test() -> i32 {
         Width: 680.0,
         Height: 62.0,
     };
-    let cfg = AppConfig::default();
-    surf.render_with_cached_pill(
+    let mut cfg = AppConfig::default();
+    cfg.glass_quality = GlassQuality::Standard;
+    surf.render_with_cached_pill_q(
         712,
         112,
         pill,
         24.0,
         cfg.material,
+        cfg.glass_quality,
         cfg.style,
         1.25,
         None,
@@ -125,13 +135,27 @@ fn run_self_test() -> i32 {
         },
     );
     let t1 = unsafe { GetTickCount64() };
-    // Second frame tests cached pill fast-path
-    surf.render_with_cached_pill(
+    // High Quality Liquid Glass build + second frame cached fast-path
+    surf.render_with_cached_pill_q(
         712,
         112,
         pill,
         24.0,
         cfg.material,
+        GlassQuality::High,
+        cfg.style,
+        1.25,
+        None,
+        |_| {},
+    );
+    let thq = unsafe { GetTickCount64() };
+    surf.render_with_cached_pill_q(
+        712,
+        112,
+        pill,
+        24.0,
+        cfg.material,
+        GlassQuality::High,
         cfg.style,
         1.25,
         None,
@@ -141,6 +165,8 @@ fn run_self_test() -> i32 {
 
     let mut cfg_rt = AppConfig::default();
     cfg_rt.style = TaskbarStyle::Android;
+    cfg_rt.glass_quality = GlassQuality::High;
+    cfg_rt.window_anim = WindowAnimStyle::Genie;
     let json = serde_json::to_string(&cfg_rt).unwrap_or_default();
     let parsed: Result<AppConfig, _> = serde_json::from_str(&json);
     let snap = SystemSnapshot {
@@ -180,9 +206,10 @@ fn run_self_test() -> i32 {
         binfo.devices.len()
     );
     println!(
-        "Render timings: first={}ms, cached_fastpath={}ms, config_roundtrip={}",
+        "Render timings: std={}ms, hq_build={}ms, cached_fastpath={}ms, config_roundtrip={}",
         t1.saturating_sub(t0),
-        t2.saturating_sub(t1),
+        thq.saturating_sub(t1),
+        t2.saturating_sub(thq),
         parsed.is_ok()
     );
 
@@ -280,14 +307,24 @@ fn main() {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), TRUE);
         CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
 
+        let is_autostart = args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--autostart" | "--background" | "--silent" | "--minimized"
+            )
+        });
+        ensure_autostart_flag_migrated();
+
         let mutex_name = to_wide("Local\\LiquidGlassTaskbar_SingleInstance_v1");
         let hmutex = CreateMutexW(std::ptr::null_mut(), TRUE, mutex_name.as_ptr());
         if GetLastError() == 183 {
-            // ERROR_ALREADY_EXISTS: wake up existing studio window
-            let cls = to_wide("LGStudioWindow");
-            let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
-            if !existing.is_null() {
-                PostMessageW(existing, WM_APP_SHOW_STUDIO_IPC, 0, 0);
+            // ERROR_ALREADY_EXISTS: wake up existing studio window unless launched silently at startup
+            if !is_autostart {
+                let cls = to_wide("LGStudioWindow");
+                let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_APP_SHOW_STUDIO_IPC, 0, 0);
+                }
             }
             if !hmutex.is_null() {
                 CloseHandle(hmutex);
@@ -358,7 +395,9 @@ fn main() {
         let mut drawer = AppDrawer::new(hinstance, ctrl_hwnd);
         drawer.set_catalog(installed.clone());
         let control_panel = ControlPanel::new(hinstance, ctrl_hwnd);
-        let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), true);
+        let show_studio_on_start = !is_autostart || args.iter().any(|a| a == "--studio");
+        let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), show_studio_on_start);
+        let anim = WindowAnimator::new(hinstance, ctrl_hwnd);
 
         let mut state = Box::new(AppState {
             cfg,
@@ -370,6 +409,7 @@ fn main() {
             drawer,
             control_panel,
             studio,
+            anim,
             pending_refresh: false,
         });
 
@@ -383,6 +423,9 @@ fn main() {
         state_ref
             .dock
             .apply_style_and_refresh(&state_ref.cfg, &mut state_ref.icons);
+        state_ref
+            .anim
+            .update_tracked_windows(&state_ref.dock.live_hwnds());
 
         let hook_fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -411,8 +454,20 @@ fn main() {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
+        let hook_loc = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            std::ptr::null_mut(),
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
 
         SetTimer(ctrl_hwnd, TIMER_STATUS_SYNC, 4000, std::ptr::null());
+        if state_ref.cfg.auto_hide_always {
+            SetTimer(ctrl_hwnd, TIMER_AUTO_HIDE_EDGE, 140, std::ptr::null());
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -421,6 +476,7 @@ fn main() {
         }
 
         KillTimer(ctrl_hwnd, TIMER_STATUS_SYNC);
+        KillTimer(ctrl_hwnd, TIMER_AUTO_HIDE_EDGE);
         if !hook_fg.is_null() {
             UnhookWinEvent(hook_fg);
         }
@@ -429,6 +485,9 @@ fn main() {
         }
         if !hook_obj.is_null() {
             UnhookWinEvent(hook_obj);
+        }
+        if !hook_loc.is_null() {
+            UnhookWinEvent(hook_loc);
         }
         restore_stock_taskbar();
         if !hmutex.is_null() {
@@ -453,23 +512,45 @@ unsafe extern "system" fn ctrl_wnd_proc(
 
     match msg {
         WM_APP_WINEVENT_DIRTY => {
-            if st.cfg.style.is_custom_dock() && st.cfg.avoid_window_overlap && lparam != 0 {
-                let ev = wparam as u32;
-                if ev == EVENT_OBJECT_SHOW
-                    || ev == EVENT_SYSTEM_MINIMIZEEND
-                    || ev == EVENT_SYSTEM_FOREGROUND
-                {
-                    let own = [
-                        st.dock.surface_hwnd,
-                        st.dock.backdrop_hwnd,
-                        st.drawer.surface_hwnd,
-                        st.drawer.backdrop_hwnd,
-                        st.control_panel.surface_hwnd,
-                        st.control_panel.backdrop_hwnd,
-                        st.studio.hwnd,
-                    ];
-                    system_hw::fit_newly_shown_window(lparam as HWND, &own);
+            let ev = wparam as u32;
+            let thwnd = lparam as HWND;
+            if ev == EVENT_OBJECT_LOCATIONCHANGE {
+                if !thwnd.is_null() && st.cfg.window_anim != WindowAnimStyle::Off {
+                    let ico = st.dock.icon_screen_rect_for_hwnd(thwnd);
+                    st.anim
+                        .on_external_win_event(ev, thwnd, ico, st.cfg.window_anim);
                 }
+                return 0;
+            }
+            if !thwnd.is_null() {
+                if ev == EVENT_SYSTEM_FOREGROUND {
+                    st.anim.refresh_foreground_snapshot(thwnd);
+                } else if ev == EVENT_SYSTEM_MINIMIZESTART {
+                    let ico = st.dock.icon_screen_rect_for_hwnd(thwnd);
+                    st.anim
+                        .on_external_win_event(ev, thwnd, ico, st.cfg.window_anim);
+                    st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
+                } else if ev == EVENT_SYSTEM_MINIMIZEEND {
+                    st.dock.trigger_bounce_for_hwnd(thwnd, &st.cfg);
+                }
+            }
+            if st.cfg.style.is_custom_dock()
+                && st.cfg.avoid_window_overlap
+                && !st.cfg.auto_hide_always
+                && !thwnd.is_null()
+                && (ev == EVENT_OBJECT_SHOW || ev == EVENT_SYSTEM_MINIMIZEEND)
+            {
+                let own = [
+                    st.dock.surface_hwnd,
+                    st.dock.backdrop_hwnd,
+                    st.drawer.surface_hwnd,
+                    st.drawer.backdrop_hwnd,
+                    st.control_panel.surface_hwnd,
+                    st.control_panel.backdrop_hwnd,
+                    st.studio.hwnd,
+                    st.anim.hwnd,
+                ];
+                system_hw::fit_newly_shown_window(thwnd, &own);
             }
             if !st.pending_refresh {
                 st.pending_refresh = true;
@@ -488,10 +569,90 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 st.pending_refresh = false;
                 st.dock
                     .refresh_windows_and_redraw(&st.cfg, &mut st.icons, false);
+                st.anim.update_tracked_windows(&st.dock.live_hwnds());
             } else if wparam == TIMER_STATUS_SYNC {
                 st.dock.check_fullscreen_state(&st.cfg);
                 st.dock.refresh_status_if_changed(&st.cfg);
+            } else if wparam == TIMER_AUTO_HIDE_EDGE {
+                let popup_open = st.control_panel.is_visible();
+                st.dock.poll_auto_hide_edge(&st.cfg, popup_open);
             }
+            0
+        }
+        m if m >= ANIM_FWD_BASE && m < ANIM_FWD_BASE + 0x100 => {
+            st.anim.handle_timer_tick();
+            0
+        }
+        WM_APP_DOCK_APP_CLICK => {
+            let eidx = wparam;
+            let mode = lparam;
+            if let Some(entry) = st.dock.entries().get(eidx).cloned() {
+                let icon_rect = st
+                    .dock
+                    .icon_screen_rect_for_entry(eidx)
+                    .unwrap_or_else(|| st.dock.monitor_rect());
+                if entry.windows.is_empty() {
+                    launch_app(&entry.target, entry.is_aumid);
+                } else if mode == 1 {
+                    if let Some(w) = entry
+                        .windows
+                        .iter()
+                        .find(|w| IsIconic(w.hwnd) == 0)
+                        .or_else(|| entry.windows.first())
+                    {
+                        st.anim
+                            .animate_minimize_hwnd(w.hwnd, icon_rect, st.cfg.window_anim);
+                    }
+                } else if mode == 2 {
+                    if let Some(w) = entry
+                        .windows
+                        .iter()
+                        .find(|w| w.is_foreground)
+                        .or_else(|| entry.windows.first())
+                    {
+                        st.anim.animate_toggle_maximize(w.hwnd, st.cfg.window_anim);
+                    }
+                } else if entry.windows.len() == 1 {
+                    let w = &entry.windows[0];
+                    if w.is_foreground && IsIconic(w.hwnd) == 0 {
+                        st.anim
+                            .animate_minimize_hwnd(w.hwnd, icon_rect, st.cfg.window_anim);
+                    } else if IsIconic(w.hwnd) != 0 {
+                        st.anim
+                            .animate_restore_and_activate(w.hwnd, icon_rect, st.cfg.window_anim);
+                    } else {
+                        activate_hwnd(w.hwnd);
+                    }
+                } else if let Some(pos) = entry.windows.iter().position(|w| w.is_foreground) {
+                    let next = &entry.windows[(pos + 1) % entry.windows.len()];
+                    if IsIconic(next.hwnd) != 0 {
+                        st.anim
+                            .animate_restore_and_activate(next.hwnd, icon_rect, st.cfg.window_anim);
+                    } else {
+                        activate_hwnd(next.hwnd);
+                    }
+                } else {
+                    let first = &entry.windows[0];
+                    if IsIconic(first.hwnd) != 0 {
+                        st.anim
+                            .animate_restore_and_activate(first.hwnd, icon_rect, st.cfg.window_anim);
+                    } else {
+                        activate_hwnd(first.hwnd);
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_TOGGLE_GLASS_QUALITY => {
+            toggle_glass_quality(st);
+            0
+        }
+        WM_APP_VOLUME_DELTA => {
+            let (cur_pct, _) = read_master_volume();
+            let next_pct = (cur_pct as i32 + lparam as i32).clamp(0, 100) as f32 / 100.0;
+            set_master_volume(next_pct);
+            st.dock.refresh_status_if_changed(&st.cfg);
+            st.control_panel.refresh_with_cfg(&st.cfg);
             0
         }
         WM_APP_OPEN_STUDIO => {
@@ -593,6 +754,16 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
                     }
+                    StudioAction::SetGlassQuality(q) => {
+                        if st.cfg.glass_quality != q {
+                            push_history(st);
+                            st.cfg.glass_quality = q;
+                            st.cfg.save();
+                            st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                            st.dock.refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                            st.control_panel.refresh_with_cfg(&st.cfg);
+                        }
+                    }
                     StudioAction::SetDockSize(sz) => {
                         push_history(st);
                         st.cfg.dock_size = sz;
@@ -612,10 +783,31 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock.render(&st.cfg);
                     }
+                    StudioAction::SetWindowAnim(wa) => {
+                        if st.cfg.window_anim != wa {
+                            push_history(st);
+                            st.cfg.window_anim = wa;
+                            st.cfg.save();
+                            st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        }
+                    }
                     StudioAction::ToggleAvoidOverlap => {
                         push_history(st);
                         st.cfg.avoid_window_overlap = !st.cfg.avoid_window_overlap;
                         st.cfg.save();
+                        st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
+                        st.dock
+                            .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+                    }
+                    StudioAction::ToggleAutoHideDock => {
+                        push_history(st);
+                        st.cfg.auto_hide_always = !st.cfg.auto_hide_always;
+                        st.cfg.save();
+                        if st.cfg.auto_hide_always {
+                            SetTimer(hwnd, TIMER_AUTO_HIDE_EDGE, 140, std::ptr::null());
+                        } else {
+                            KillTimer(hwnd, TIMER_AUTO_HIDE_EDGE);
+                        }
                         st.studio.sync_state_and_repaint(&st.cfg, st.history.len(), None);
                         st.dock
                             .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
@@ -691,6 +883,12 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 WM_RBUTTONUP => st
                     .dock
                     .handle_right_click(x, y, &mut st.cfg, &mut st.icons),
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    let mut pt = POINT { x, y };
+                    ScreenToClient(st.dock.surface_hwnd, &mut pt);
+                    st.dock.handle_scroll(pt.x, pt.y, delta);
+                }
                 WM_TIMER if wparam == dock::TIMER_ANIM => st.dock.handle_anim_tick(&st.cfg),
                 _ => {}
             }
@@ -785,6 +983,21 @@ fn undo_last_change(st: &mut AppState) {
             Some(("Nothing to undo — use 'Rollback to Stock' to revert Windows settings".to_string(), false)),
         );
     }
+}
+
+fn toggle_glass_quality(st: &mut AppState) {
+    push_history(st);
+    st.cfg.glass_quality = if st.cfg.glass_quality.is_high() {
+        GlassQuality::Standard
+    } else {
+        GlassQuality::High
+    };
+    st.cfg.save();
+    st.studio
+        .sync_state_and_repaint(&st.cfg, st.history.len(), None);
+    st.dock
+        .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
+    st.control_panel.refresh_with_cfg(&st.cfg);
 }
 
 fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWND) {
@@ -902,6 +1115,18 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
             };
             set_style(st, next);
             st.control_panel.refresh_with_cfg(&st.cfg);
+        }
+        ControlAction::ToggleGlassQuality => {
+            toggle_glass_quality(st);
+        }
+        ControlAction::MediaPrev => {
+            send_single_key(VK_MEDIA_PREV_TRACK);
+        }
+        ControlAction::MediaPlayPause => {
+            send_single_key(VK_MEDIA_PLAY_PAUSE);
+        }
+        ControlAction::MediaNext => {
+            send_single_key(VK_MEDIA_NEXT_TRACK);
         }
         ControlAction::SetDockSize(sz) => {
             push_history(st);

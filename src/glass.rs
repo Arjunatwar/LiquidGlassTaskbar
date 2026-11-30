@@ -1,5 +1,5 @@
 use crate::apps::IconBitmap;
-use crate::config::{GlassMaterial, GlassPalette, TaskbarStyle};
+use crate::config::{GlassMaterial, GlassPalette, GlassQuality, TaskbarStyle};
 use crate::win32::*;
 use std::ffi::c_void;
 
@@ -377,8 +377,228 @@ struct BgCacheKey {
     ph: i32,
     radius_tenths: i32,
     material: GlassMaterial,
+    quality: GlassQuality,
     style: TaskbarStyle,
     extra_pill: Option<(i32, i32, i32, i32, i32)>,
+}
+
+#[inline]
+fn hash_noise(x: i32, y: i32) -> f32 {
+    let mut n = (x.wrapping_mul(374761393)) ^ (y.wrapping_mul(668265263));
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    let bits = (n ^ (n >> 16)) as u32;
+    (bits & 0xFFFF) as f32 * (1.0 / 65535.0)
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sd_round_rect_grad(fx: f32, fy: f32, r: RectF, rad: f32) -> (f32, f32, f32) {
+    let rad = rad.clamp(1.0, r.Width.min(r.Height) * 0.5);
+    let cx = r.X + r.Width * 0.5;
+    let cy = r.Y + r.Height * 0.5;
+    let hx = (r.Width * 0.5 - rad).max(0.0);
+    let hy = (r.Height * 0.5 - rad).max(0.0);
+    let px = fx - cx;
+    let py = fy - cy;
+    let qx = px.abs() - hx;
+    let qy = py.abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let out_len = (ox * ox + oy * oy).sqrt();
+    let d = out_len + qx.max(qy).min(0.0) - rad;
+
+    let (nx, ny) = if out_len > 1e-4 {
+        (ox / out_len * px.signum(), oy / out_len * py.signum())
+    } else if qx > qy {
+        (px.signum(), 0.0)
+    } else {
+        (0.0, py.signum())
+    };
+    (d, nx, ny)
+}
+
+#[inline]
+fn blend_premul(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
+    let sa = sa.clamp(0.0, 1.0);
+    if sa <= 0.001 {
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let inv = 1.0 - sa;
+    let out_a = (sa + da * inv).clamp(0.0, 1.0);
+    let b = (sb + dst[0] as f32 * inv).min(out_a * 255.0);
+    let g = (sg + dst[1] as f32 * inv).min(out_a * 255.0);
+    let r = (sr + dst[2] as f32 * inv).min(out_a * 255.0);
+    dst[0] = b.clamp(0.0, 255.0) as u8;
+    dst[1] = g.clamp(0.0, 255.0) as u8;
+    dst[2] = r.clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+}
+
+/// High-Quality Optical Liquid Glass SDF Shader (runs once per cache miss -> 0% GPU idle cost).
+/// Features: analytical smooth Gaussian drop shadow, refractive lens body gradient, curved meniscus
+/// specular cushion, Schlick Fresnel bevel, prismatic RGB rim dispersion, internal groove depth, and sub-LSB dither.
+unsafe fn render_hq_liquid_glass_pill(
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+    rect: RectF,
+    radius: f32,
+    material: GlassMaterial,
+    scale: f32,
+) {
+    let pixel_bytes = std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize);
+    let max_spread = (15.0 * scale).ceil() as i32;
+    let x_min = (rect.X.floor() as i32 - max_spread).max(0);
+    let y_min = (rect.Y.floor() as i32 - max_spread).max(0);
+    let x_max = (rect.X.ceil() as i32 + rect.Width.ceil() as i32 + max_spread).min(w);
+    let y_max = (rect.Y.ceil() as i32 + rect.Height.ceil() as i32 + max_spread).min(h);
+
+    let inv_w = 1.0 / rect.Width.max(1.0);
+    let inv_h = 1.0 / rect.Height.max(1.0);
+    let shadow_sigma1 = (3.4 * scale).max(2.0);
+    let shadow_sigma2 = (8.2 * scale).max(4.5);
+    let shadow_k1 = -0.5 / (shadow_sigma1 * shadow_sigma1);
+    let shadow_k2 = -0.5 / (shadow_sigma2 * shadow_sigma2);
+
+    for y in y_min..y_max {
+        let fy = y as f32 + 0.5;
+        let v = ((fy - rect.Y) * inv_h).clamp(0.0, 1.0);
+        for x in x_min..x_max {
+            let fx = x as f32 + 0.5;
+            let u = ((fx - rect.X) * inv_w).clamp(0.0, 1.0);
+            let idx = ((y * w + x) * 4) as usize;
+            let px_slice = &mut pixel_bytes[idx..idx + 4];
+
+            // 1. Soft Gaussian drop shadow beneath pill
+            let (d_sh, _, _) = sd_round_rect_grad(fx, fy - 4.0 * scale, rect, radius);
+            if d_sh > -1.0 * scale {
+                let sd = d_sh.max(0.0);
+                let sa = ((sd * sd * shadow_k1).exp() * 0.21 + (sd * sd * shadow_k2).exp() * 0.11)
+                    .clamp(0.0, 0.34);
+                if sa > 0.003 {
+                    blend_premul(px_slice, 0.0, 0.0, 0.0, sa);
+                }
+            }
+
+            // 2. Pill signed distance + normal
+            let (d, nx, ny) = sd_round_rect_grad(fx, fy, rect, radius);
+            if d > 1.2 * scale {
+                continue;
+            }
+            let cov = smoothstep(0.95, -0.75, d);
+            if cov <= 0.002 {
+                continue;
+            }
+
+            let dither = hash_noise(x, y) - 0.5;
+            let grain = if material == GlassMaterial::Frosted {
+                (hash_noise(x + 17, y + 31) - 0.5) * 9.0
+            } else {
+                0.0
+            };
+
+            // 3. Base optical refraction glass fill gradient per material
+            let (mut br, mut bg, mut bb, mut ba) = match material {
+                GlassMaterial::Crystal => (
+                    236.0 - v * 28.0 + u * 10.0,
+                    246.0 - v * 16.0 + u * 6.0,
+                    255.0 - v * 4.0,
+                    0.29 - v * 0.11,
+                ),
+                GlassMaterial::Frosted => (
+                    242.0 - v * 26.0,
+                    247.0 - v * 16.0,
+                    255.0 - v * 8.0,
+                    0.38 - v * 0.12,
+                ),
+                GlassMaterial::Obsidian => (
+                    26.0 + (1.0 - v) * 26.0,
+                    32.0 + (1.0 - v) * 24.0,
+                    48.0 + (1.0 - v) * 30.0,
+                    0.46 - v * 0.10,
+                ),
+                GlassMaterial::Aurora => {
+                    let wave = (u * std::f32::consts::PI * 1.4).sin();
+                    (
+                        205.0 + wave * 34.0 - v * 18.0,
+                        230.0 - wave * 12.0 - v * 10.0,
+                        255.0,
+                        0.32 - v * 0.10,
+                    )
+                }
+            };
+
+            // 4. Curved meniscus dome specular highlight + bottom caustic internal bounce
+            let edge_fade = smoothstep(0.0, 0.06, u) * smoothstep(1.0, 0.94, u);
+            let top_dome = ((1.0 - v / 0.44).clamp(0.0, 1.0)).powf(2.15) * edge_fade;
+            let dome_gain = match material {
+                GlassMaterial::Obsidian => 0.16,
+                GlassMaterial::Frosted => 0.27,
+                _ => 0.25,
+            };
+            let glint_band = (-((u * 0.55 + v * 0.85) - 0.28).powi(2) * 24.0).exp() * 0.10;
+            let sheen = top_dome * dome_gain + glint_band * edge_fade;
+            br += sheen * 255.0 + grain;
+            bg += sheen * 255.0 + grain;
+            bb += sheen * 255.0 + grain;
+            ba += sheen * 0.42;
+
+            // Internal bottom liquid caustic glow
+            let depth_in = (-d / scale).max(0.0);
+            let bot_caustic = ((v - 0.68) / 0.32).clamp(0.0, 1.0).powi(2)
+                * (-((depth_in - 3.0) / 5.5).powi(2)).exp()
+                * 0.14;
+            br += bot_caustic * 195.0;
+            bg += bot_caustic * 230.0;
+            bb += bot_caustic * 255.0;
+            ba += bot_caustic * 0.45;
+
+            // 5. Thick optical inner groove + Fresnel prismatic specular rim
+            let groove = smoothstep(0.9, 1.8, depth_in) * smoothstep(3.8, 2.0, depth_in);
+            let groove_dark = match material {
+                GlassMaterial::Obsidian => 0.34,
+                _ => 0.17,
+            };
+            br *= 1.0 - groove * groove_dark;
+            bg *= 1.0 - groove * groove_dark;
+            bb *= 1.0 - groove * groove_dark;
+            ba += groove * 0.08;
+
+            // Chromatic Fresnel edge dispersion (signature liquid prism bevel)
+            let rim = smoothstep(2.4, 0.4, depth_in);
+            let key_light = (0.58 - 0.34 * ny - 0.18 * nx).clamp(0.18, 1.0);
+            let rim_strength = rim * key_light;
+            let prism = (-((nx - ny) * 0.7)).clamp(-1.0, 1.0);
+            let disp_r = if prism > 0.0 { prism * 34.0 } else { 0.0 };
+            let disp_b = if prism < 0.0 { (-prism) * 44.0 } else { 22.0 };
+            let rim_lum = match material {
+                GlassMaterial::Obsidian => 225.0,
+                _ => 255.0,
+            };
+            let rim_alpha = rim_strength
+                * match material {
+                    GlassMaterial::Obsidian => 0.64,
+                    _ => 0.78,
+                };
+            br += rim_alpha * (rim_lum + disp_r);
+            bg += rim_alpha * rim_lum;
+            bb += rim_alpha * (rim_lum + disp_b);
+            ba += rim_alpha * 0.92;
+
+            let final_a = (ba * cov).clamp(0.0, 1.0);
+            // Premultiply and apply sub-LSB dither so huge glass panels never band
+            let pr = ((br.clamp(0.0, 255.0) * final_a) + dither * 1.1).clamp(0.0, final_a * 255.0);
+            let pg = ((bg.clamp(0.0, 255.0) * final_a) + dither * 1.1).clamp(0.0, final_a * 255.0);
+            let pb = ((bb.clamp(0.0, 255.0) * final_a) + dither * 1.1).clamp(0.0, final_a * 255.0);
+            blend_premul(px_slice, pr, pg, pb, final_a);
+        }
+    }
 }
 
 /// Premultiplied 32-bit ARGB layered window surface with static glass background caching
@@ -471,13 +691,14 @@ impl LayeredSurface {
         true
     }
 
-    pub fn render_with_cached_pill<F>(
+    pub fn render_with_cached_pill_q<F>(
         &mut self,
         w: i32,
         h: i32,
         pill: RectF,
         radius: f32,
         material: GlassMaterial,
+        quality: GlassQuality,
         style: TaskbarStyle,
         scale: f32,
         extra_pill: Option<(RectF, f32)>,
@@ -497,6 +718,7 @@ impl LayeredSurface {
             ph: pill.Height.round() as i32,
             radius_tenths: (radius * 10.0).round() as i32,
             material,
+            quality,
             style,
             extra_pill: extra_pill.map(|(r, er)| {
                 (
@@ -515,7 +737,28 @@ impl LayeredSurface {
 
             if self.bg_key.as_ref() != Some(&key) {
                 std::ptr::write_bytes(self.bits, 0, pixel_count * 4);
-                if let Some((bmp, gfx)) = self.begin_gdip() {
+                if quality.is_high() {
+                    render_hq_liquid_glass_pill(
+                        self.bits,
+                        w,
+                        h,
+                        pill,
+                        radius,
+                        material,
+                        scale,
+                    );
+                    if let Some((erect, erad)) = extra_pill {
+                        render_hq_liquid_glass_pill(
+                            self.bits,
+                            w,
+                            h,
+                            erect,
+                            erad,
+                            material,
+                            scale,
+                        );
+                    }
+                } else if let Some((bmp, gfx)) = self.begin_gdip() {
                     draw_liquid_glass_pill(
                         gfx,
                         pill.X,
@@ -724,7 +967,14 @@ pub unsafe fn draw_app_icon(
     }
     if let Some(bmp) = icon {
         if !bmp.gp_bitmap.is_null() {
-            (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
+            // Gentle squircle clip keeps circular icons untouched while softening legacy square .ico edges
+            if let Some(clip) = create_round_rect_path(x, y, size, size, size * 0.16) {
+                (gdip().set_clip_path)(gfx, clip.0, COMBINE_MODE_REPLACE);
+                (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
+                (gdip().reset_clip)(gfx);
+            } else {
+                (gdip().draw_image_rect)(gfx, bmp.gp_bitmap, x, y, size, size);
+            }
             return;
         }
     }
@@ -1365,4 +1615,108 @@ pub unsafe fn draw_glyph_audio_device(
         );
         fill_round_rect(gfx, cx - 2.0 * s, cy + h * 0.25, 4.0 * s, 1.4 * s, 0.7 * s, col);
     }
+}
+
+pub unsafe fn draw_glyph_palette(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let r = 6.2 * s;
+    draw_round_rect(gfx, cx - r, cy - r, r * 2.0, r * 2.0, r * 0.85, col, (1.5 * s).max(1.2));
+    for (dx, dy) in [(-2.4, -2.0), (2.2, -2.0), (-2.2, 2.2)] {
+        fill_round_rect(
+            gfx,
+            cx + dx * s - 1.3 * s,
+            cy + dy * s - 1.3 * s,
+            2.6 * s,
+            2.6 * s,
+            1.3 * s,
+            col,
+        );
+    }
+}
+
+pub unsafe fn draw_glyph_dock_bar(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    draw_round_rect(
+        gfx,
+        cx - 7.0 * s,
+        cy - 5.5 * s,
+        14.0 * s,
+        11.0 * s,
+        3.0 * s,
+        col,
+        (1.45 * s).max(1.2),
+    );
+    fill_round_rect(gfx, cx - 5.0 * s, cy + 1.4 * s, 10.0 * s, 2.4 * s, 1.2 * s, col);
+}
+
+pub unsafe fn draw_glyph_fullscreen(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let d = 5.8 * s;
+        let arm = 3.2 * s;
+        // Top-left corner
+        (gdip().draw_line)(gfx, pen, cx - d, cy - d, cx - d + arm, cy - d);
+        (gdip().draw_line)(gfx, pen, cx - d, cy - d, cx - d, cy - d + arm);
+        // Top-right corner
+        (gdip().draw_line)(gfx, pen, cx + d, cy - d, cx + d - arm, cy - d);
+        (gdip().draw_line)(gfx, pen, cx + d, cy - d, cx + d, cy - d + arm);
+        // Bottom-left corner
+        (gdip().draw_line)(gfx, pen, cx - d, cy + d, cx - d + arm, cy + d);
+        (gdip().draw_line)(gfx, pen, cx - d, cy + d, cx - d, cy + d - arm);
+        // Bottom-right corner
+        (gdip().draw_line)(gfx, pen, cx + d, cy + d, cx + d - arm, cy + d);
+        (gdip().draw_line)(gfx, pen, cx + d, cy + d, cx + d, cy + d - arm);
+    }
+}
+
+pub unsafe fn draw_glyph_media(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, kind: u8, col: u32) {
+    // kind: 0 = Prev, 1 = Play/Pause, 2 = Next (solid crisp geometric shapes)
+    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+    if (gdip().create_solid_fill)(col, &mut brush) != 0 || brush.is_null() {
+        return;
+    }
+    let _b = GpBrushGuard(brush);
+    match kind {
+        0 => {
+            fill_round_rect(gfx, cx - 6.0 * s, cy - 4.6 * s, 2.2 * s, 9.2 * s, 1.0 * s, col);
+            let pts = [
+                PointF { X: cx - 3.0 * s, Y: cy },
+                PointF { X: cx + 4.8 * s, Y: cy - 4.6 * s },
+                PointF { X: cx + 4.8 * s, Y: cy + 4.6 * s },
+            ];
+            (gdip().fill_polygon)(gfx, brush, pts.as_ptr(), 3, FILL_MODE_WINDING);
+        }
+        2 => {
+            fill_round_rect(gfx, cx + 3.8 * s, cy - 4.6 * s, 2.2 * s, 9.2 * s, 1.0 * s, col);
+            let pts = [
+                PointF { X: cx + 3.0 * s, Y: cy },
+                PointF { X: cx - 4.8 * s, Y: cy - 4.6 * s },
+                PointF { X: cx - 4.8 * s, Y: cy + 4.6 * s },
+            ];
+            (gdip().fill_polygon)(gfx, brush, pts.as_ptr(), 3, FILL_MODE_WINDING);
+        }
+        _ => {
+            let pts = [
+                PointF { X: cx - 6.4 * s, Y: cy - 4.6 * s },
+                PointF { X: cx + 0.6 * s, Y: cy },
+                PointF { X: cx - 6.4 * s, Y: cy + 4.6 * s },
+            ];
+            (gdip().fill_polygon)(gfx, brush, pts.as_ptr(), 3, FILL_MODE_WINDING);
+            fill_round_rect(gfx, cx + 2.2 * s, cy - 4.4 * s, 2.2 * s, 8.8 * s, 1.0 * s, col);
+            fill_round_rect(gfx, cx + 5.6 * s, cy - 4.4 * s, 2.2 * s, 8.8 * s, 1.0 * s, col);
+        }
+    }
+}
+
+pub unsafe fn draw_glyph_prism(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.55 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let rx = 6.2 * s;
+        let ry = 6.2 * s;
+        (gdip().draw_line)(gfx, pen, cx, cy - ry, cx + rx, cy);
+        (gdip().draw_line)(gfx, pen, cx + rx, cy, cx, cy + ry);
+        (gdip().draw_line)(gfx, pen, cx, cy + ry, cx - rx, cy);
+        (gdip().draw_line)(gfx, pen, cx - rx, cy, cx, cy - ry);
+    }
+    fill_round_rect(gfx, cx - 2.0 * s, cy - 2.0 * s, 4.0 * s, 4.0 * s, 2.0 * s, col);
 }

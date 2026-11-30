@@ -32,7 +32,7 @@ pub fn reset_fitted_window_tracking() {
 
 pub fn reserve_work_area_and_fit_windows(
     mon_rect: RECT,
-    safe_bottom: i32,
+    fixed_safe_bottom: i32,
     force_fit_all: bool,
     own_hwnds: &[HWND],
 ) {
@@ -42,7 +42,7 @@ pub fn reserve_work_area_and_fit_windows(
         return;
     }
 
-    let clamped_bottom = safe_bottom.clamp(orig.top + 260, orig.bottom);
+    let clamped_bottom = fixed_safe_bottom.clamp(orig.top + 260, orig.bottom);
     let target = RECT {
         left: orig.left,
         top: orig.top,
@@ -50,32 +50,43 @@ pub fn reserve_work_area_and_fit_windows(
         bottom: orig.bottom.min(clamped_bottom),
     };
 
-    let cur = capture_work_area_rect().map(|[l, t, r, b]| RECT {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
-    });
-    let changed = cur != Some(target);
-    if changed {
-        if set_system_work_area_fast(target) {
-            mark_work_area_modified(true);
-        }
+    let prev = reserved_state().lock().ok().and_then(|g| *g);
+    if !force_fit_all && prev == Some((mon_rect, target)) {
+        return;
     }
 
     if let Ok(mut g) = reserved_state().lock() {
         *g = Some((mon_rect, target));
     }
 
-    if changed || force_fit_all {
+    let cur = capture_work_area_rect().map(|[l, t, r, b]| RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    });
+    let wa_changed = cur != Some(target);
+    if wa_changed {
+        if set_system_work_area_fast(target) {
+            mark_work_area_modified(true);
+            notify_non_shell_windows_work_area();
+        }
+    }
+
+    if wa_changed || force_fit_all || prev != Some((mon_rect, target)) {
         reset_fitted_window_tracking();
         fit_open_windows_above_workarea(mon_rect, target, own_hwnds);
     }
 }
 
 pub fn release_reserved_work_area() {
-    if let Ok(mut g) = reserved_state().lock() {
-        *g = None;
+    let was_reserved = reserved_state()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .is_some();
+    if !was_reserved {
+        return;
     }
     reset_fitted_window_tracking();
     restore_work_area_if_modified();
@@ -216,7 +227,9 @@ fn fit_single_window(
             }
         }
 
-        if vis.bottom <= target.bottom + 1 || vis.top >= target.bottom - 90 {
+        // Leave generous 4px tolerance so DWM rounded-corner / border rounding never triggers
+        // repetitive resizes.
+        if vis.bottom <= target.bottom + 4 || vis.top >= target.bottom - 90 {
             return;
         }
 
@@ -225,17 +238,12 @@ fn fit_single_window(
         let avail_h = (target.bottom - target.top).max(240);
 
         if zoomed {
-            // Maximized Chromium/Electron or custom windows that didn't snap to SPI_SETWORKAREA
-            let new_h = (target.bottom + pad_bottom - wr.top).max(240);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                wr.left,
-                wr.top,
-                wr.right - wr.left,
-                new_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            // Maximized windows already obey SPI_SETWORKAREA natively once notified via WM_SETTINGCHANGE.
+            // Never call SetWindowPos on a WS_MAXIMIZE window unless it is severely overhanging (>12px),
+            // and never fight it repeatedly.
+            if vis.bottom > target.bottom + 12 {
+                PostMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0);
+            }
             return;
         }
 

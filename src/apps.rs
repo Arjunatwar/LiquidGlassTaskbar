@@ -374,6 +374,10 @@ fn query_hw_summary_sync() -> CachedHwSummary {
     summary
 }
 
+pub fn refresh_hw_summary_sync_public() {
+    let _ = query_hw_summary_sync();
+}
+
 /// Refreshes slow WMI Brightness, WLAN, and Bluetooth status off the main UI thread
 /// so dock and panel animations never hitch.
 pub fn refresh_hw_summary_async(notify_hwnd: HWND) {
@@ -1236,6 +1240,99 @@ pub fn is_fullscreen_active_on_monitor(mon_rect: RECT, own_hwnds: &[HWND]) -> bo
             && vis.top <= mon_rect.top
             && vis.right >= mon_rect.right
             && vis.bottom >= mon_rect.bottom
+    }
+}
+
+pub fn resolve_dropped_path(raw_path: &str) -> Option<PinnedApp> {
+    let trimmed = raw_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if !p.exists() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let mut target = trimmed.to_string();
+    let mut display_name = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string());
+
+    if lower.ends_with(".lnk") {
+        if let Some(resolved) = resolve_shortcut_target(trimmed) {
+            if !resolved.is_empty() && Path::new(&resolved).exists() {
+                target = resolved;
+            }
+        }
+    } else if p.is_file() && lower.ends_with(".exe") {
+        display_name = prettify_exe_name(&display_name);
+    }
+
+    let id = normalize_app_id(&target, false);
+    Some(PinnedApp {
+        id,
+        name: display_name,
+        target,
+        is_aumid: false,
+    })
+}
+
+fn resolve_shortcut_target(lnk_path: &str) -> Option<String> {
+    unsafe {
+        let mut sl_ptr: *mut c_void = std::ptr::null_mut();
+        if CoCreateInstance(
+            &CLSID_ShellLink,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IShellLinkW,
+            &mut sl_ptr,
+        ) != 0
+            || sl_ptr.is_null()
+        {
+            return None;
+        }
+        let pf = com_query_interface(sl_ptr, &IID_IPersistFile);
+        if let Some(pf_ptr) = pf {
+            let pf_vtbl = *(pf_ptr as *const *const *const c_void);
+            // IPersistFile::Load is slot 5 (IUnknown 0..2, IPersist::GetClassID 3, IsDirty 4, Load 5)
+            let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT =
+                std::mem::transmute(*pf_vtbl.add(5));
+            let wlnk = to_wide(lnk_path);
+            let hr = load(pf_ptr, wlnk.as_ptr(), STGM_READ);
+            com_release(pf_ptr);
+            if hr == 0 {
+                let mut buf = [0u16; 1024];
+                let sl_vtbl = *(sl_ptr as *const *const *const c_void);
+                // IShellLinkW::GetPath is slot 3
+                let get_path: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut u16,
+                    i32,
+                    *mut c_void,
+                    u32,
+                ) -> HRESULT = std::mem::transmute(*sl_vtbl.add(3));
+                if get_path(
+                    sl_ptr,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                ) == 0
+                {
+                    let out = from_wide_slice(&buf);
+                    com_release(sl_ptr);
+                    if !out.trim().is_empty() {
+                        return Some(out);
+                    }
+                    return None;
+                }
+            }
+        }
+        com_release(sl_ptr);
+        None
     }
 }
 

@@ -1781,3 +1781,35 @@ pub unsafe fn draw_glyph_prism(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, c
     }
     fill_round_rect(gfx, cx - 2.0 * s, cy - 2.0 * s, 4.0 * s, 4.0 * s, 2.0 * s, col);
 }
+
+pub unsafe fn draw_glyph_bell(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.45 * s).max(1.15), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        // Bell dome + clapper base
+        (gdip().draw_line)(gfx, pen, cx - 4.8 * s, cy + 2.8 * s, cx + 4.8 * s, cy + 2.8 * s);
+        (gdip().draw_line)(gfx, pen, cx - 3.6 * s, cy - 1.4 * s, cx - 4.4 * s, cy + 2.8 * s);
+        (gdip().draw_line)(gfx, pen, cx + 3.6 * s, cy - 1.4 * s, cx + 4.4 * s, cy + 2.8 * s);
+        (gdip().draw_line)(gfx, pen, cx - 3.6 * s, cy - 1.4 * s, cx - 1.8 * s, cy - 4.4 * s);
+        (gdip().draw_line)(gfx, pen, cx + 3.6 * s, cy - 1.4 * s, cx + 1.8 * s, cy - 4.4 * s);
+        (gdip().draw_line)(gfx, pen, cx - 1.8 * s, cy - 4.4 * s, cx + 1.8 * s, cy - 4.4 * s);
+        (gdip().draw_line)(gfx, pen, cx, cy - 5.8 * s, cx, cy - 4.5 * s);
+    }
+    fill_round_rect(gfx, cx - 1.5 * s, cy + 3.6 * s, 3.0 * s, 2.2 * s, 1.1 * s, col);
+}
+
+pub unsafe fn draw_glyph_close_x(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.4 * s).max(1.1), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let r = 3.6 * s;
+        (gdip().draw_line)(gfx, pen, cx - r, cy - r, cx + r, cy + r);
+        (gdip().draw_line)(gfx, pen, cx + r, cy - r, cx - r, cy + r);
+    }
+}
+
+pub unsafe fn draw_glyph_battery_mini(gfx: *mut GpGraphics, cx: f32, cy: f32, s: f32, col: u32) {
+    draw_round_rect(gfx, cx - 6.0 * s, cy - 3.6 * s, 10.5 * s, 7.2 * s, 2.0 * s, col, (1.25 * s).max(1.0));
+    fill_round_rect(gfx, cx + 4.6 * s, cy - 1.6 * s, 1.6 * s, 3.2 * s, 0.7 * s, col);
+    fill_round_rect(gfx, cx - 4.4 * s, cy - 2.0 * s, 7.0 * s, 4.0 * s, 1.0 * s, col);
+}

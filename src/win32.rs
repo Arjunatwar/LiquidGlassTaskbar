@@ -385,9 +385,43 @@ pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP: u32 = 0x8000;
 pub const WM_USER: u32 = 0x0400;
+
+pub const CF_HDROP: u16 = 15;
+pub const DVASPECT_CONTENT: u32 = 1;
+pub const TYMED_HGLOBAL: u32 = 1;
+pub const DROPEFFECT_NONE: u32 = 0;
+pub const DROPEFFECT_COPY: u32 = 1;
+pub const DROPEFFECT_LINK: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct POINTL {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FORMATETC {
+    pub cfFormat: u16,
+    pub ptd: *mut c_void,
+    pub dwAspect: u32,
+    pub lindex: i32,
+    pub tymed: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct STGMEDIUM {
+    pub tymed: u32,
+    pub hGlobal: HANDLE,
+    pub pUnkForRelease: *mut c_void,
+}
 
 pub const MA_NOACTIVATE: LRESULT = 3;
 pub const HTCLIENT: LRESULT = 1;
@@ -522,6 +556,7 @@ pub const ABM_SETSTATE: u32 = 0x0000_000A;
 pub const ABS_AUTOHIDE: isize = 0x0000_0001;
 
 pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
+pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 pub const KEY_READ: u32 = 0x20019;
 pub const KEY_WRITE: u32 = 0x20006;
 pub const REG_DWORD: u32 = 4;
@@ -555,6 +590,11 @@ pub const IID_IEnumShellItems: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_
 pub const IID_IShellItemImageFactory: GUID =
     GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
 pub const IID_IPropertyStore: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
+pub const IID_IUnknown: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+pub const IID_IDropTarget: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
+pub const CLSID_ShellLink: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+pub const IID_IShellLinkW: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+pub const IID_IPersistFile: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
 pub const CLSID_MMDeviceEnumerator: GUID =
     GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 pub const IID_IMMDeviceEnumerator: GUID =
@@ -795,6 +835,7 @@ extern "system" {
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
     pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     pub fn MonitorFromWindow(hwnd: HWND, dwFlags: u32) -> HMONITOR;
     pub fn MonitorFromPoint(pt: POINT, dwFlags: u32) -> HMONITOR;
     pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
@@ -905,6 +946,10 @@ extern "system" {
         nIcons: u32,
     ) -> u32;
     pub fn SHAppBarMessage(dwMessage: u32, pData: *mut APPBARDATA) -> usize;
+    pub fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
+    pub fn DragQueryFileW(hDrop: HANDLE, iFile: u32, lpszFile: *mut u16, cch: u32) -> u32;
+    pub fn DragQueryPoint(hDrop: HANDLE, ppt: *mut POINT) -> BOOL;
+    pub fn DragFinish(hDrop: HANDLE);
 }
 
 #[repr(C)]
@@ -927,6 +972,11 @@ impl Default for VARIANT_RAW {
 extern "system" {
     pub fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> HRESULT;
     pub fn CoUninitialize();
+    pub fn OleInitialize(pvReserved: *mut c_void) -> HRESULT;
+    pub fn OleUninitialize();
+    pub fn RegisterDragDrop(hwnd: HWND, pDropTarget: *mut c_void) -> HRESULT;
+    pub fn RevokeDragDrop(hwnd: HWND) -> HRESULT;
+    pub fn ReleaseStgMedium(pmedium: *mut STGMEDIUM);
     pub fn CoCreateInstance(
         rclsid: *const GUID,
         pUnkOuter: *mut c_void,
@@ -1043,6 +1093,7 @@ pub struct DwmApi {
     inet_connected: Option<unsafe extern "system" fn(*mut u32, u32) -> BOOL>,
     time_begin_period: Option<unsafe extern "system" fn(u32) -> u32>,
     time_end_period: Option<unsafe extern "system" fn(u32) -> u32>,
+    change_msg_filter: Option<unsafe extern "system" fn(HWND, u32, u32, *mut c_void) -> BOOL>,
 }
 
 unsafe impl Send for DwmApi {}
@@ -1076,6 +1127,8 @@ pub fn dyn_api() -> &'static DwmApi {
             time_begin_period: load_proc("winmm.dll", "timeBeginPeriod")
                 .map(|p| std::mem::transmute(p)),
             time_end_period: load_proc("winmm.dll", "timeEndPeriod")
+                .map(|p| std::mem::transmute(p)),
+            change_msg_filter: load_proc("user32.dll", "ChangeWindowMessageFilterEx")
                 .map(|p| std::mem::transmute(p)),
         }
     })
@@ -2135,6 +2188,29 @@ pub fn rollback_windows_settings(
     }
     if !restore_autostart {
         set_autostart(false);
+    }
+}
+
+pub fn allow_drag_drop_messages(hwnd: HWND) {
+    unsafe {
+        if let Some(f) = dyn_api().change_msg_filter {
+            // MSGFLT_ALLOW = 1; WM_COPYGLOBALDATA = 0x0049, WM_DROPFILES = 0x0233
+            let _ = f(hwnd, WM_DROPFILES, 1, std::ptr::null_mut());
+            let _ = f(hwnd, 0x0049, 1, std::ptr::null_mut());
+        }
+    }
+}
+
+pub fn hklm_key_exists(subkey: &str) -> bool {
+    unsafe {
+        let wkey = to_wide(subkey);
+        let mut hkey: usize = 0;
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
     }
 }
 

@@ -1025,73 +1025,100 @@ pub fn query_wifi_details(include_networks: bool) -> WifiStatusInfo {
         if enum_if(client, std::ptr::null(), &mut list_ptr) == 0 && !list_ptr.is_null() {
             let count = (*list_ptr).dwNumberOfItems as usize;
             if count > 0 {
-                let first = &*(*list_ptr).InterfaceInfo.as_ptr();
-                info.present = true;
-                info.interface_guid = Some(first.InterfaceGuid);
-                info.interface_desc = from_wide_slice(&first.strInterfaceDescription);
-                info.radio_on = first.isState != 0;
+                // Pick best interface among all WLAN adapters (connected > radio on > real NIC > index 0)
+                let base_ptr = (*list_ptr).InterfaceInfo.as_ptr();
+                let mut best_score = -1i32;
+                let mut best_info = WifiStatusInfo::default();
+                let mut best_guid: Option<GUID> = None;
 
-                if let Some(qif) = api.query_if {
-                    // Check software radio state (opcode 4 = wlan_intf_opcode_radio_state)
-                    let mut sz = 0u32;
-                    let mut pdata: *mut c_void = std::ptr::null_mut();
-                    let mut vtype = 0i32;
-                    if qif(
-                        client,
-                        &first.InterfaceGuid,
-                        4,
-                        std::ptr::null(),
-                        &mut sz,
-                        &mut pdata,
-                        &mut vtype,
-                    ) == 0
-                        && !pdata.is_null()
-                    {
-                        let rstate = &*(pdata as *const WLAN_RADIO_STATE);
-                        let n = (rstate.dwNumberOfPhys as usize).min(64);
-                        if n > 0 {
-                            info.radio_on = (0..n).any(|i| {
-                                let p = rstate.PhyRadioState[i];
-                                p.dot11SoftwareRadioState == 1 && p.dot11HardwareRadioState != 2
-                            });
+                for idx in 0..count {
+                    let iface = &*base_ptr.add(idx);
+                    let mut cand = WifiStatusInfo::default();
+                    cand.present = true;
+                    cand.interface_guid = Some(iface.InterfaceGuid);
+                    cand.interface_desc = from_wide_slice(&iface.strInterfaceDescription);
+                    cand.radio_on = iface.isState != 0;
+                    let mut is_connected = false;
+
+                    if let Some(qif) = api.query_if {
+                        let mut sz = 0u32;
+                        let mut pdata: *mut c_void = std::ptr::null_mut();
+                        let mut vtype = 0i32;
+                        if qif(
+                            client,
+                            &iface.InterfaceGuid,
+                            4,
+                            std::ptr::null(),
+                            &mut sz,
+                            &mut pdata,
+                            &mut vtype,
+                        ) == 0
+                            && !pdata.is_null()
+                        {
+                            let rstate = &*(pdata as *const WLAN_RADIO_STATE);
+                            let n = (rstate.dwNumberOfPhys as usize).min(64);
+                            if n > 0 {
+                                cand.radio_on = (0..n).any(|i| {
+                                    let p = rstate.PhyRadioState[i];
+                                    p.dot11SoftwareRadioState == 1
+                                        && p.dot11HardwareRadioState != 2
+                                });
+                            }
+                            free_mem(pdata);
                         }
-                        free_mem(pdata);
+
+                        let mut csz = 0u32;
+                        let mut cpdata: *mut c_void = std::ptr::null_mut();
+                        let mut cvtype = 0i32;
+                        if qif(
+                            client,
+                            &iface.InterfaceGuid,
+                            7,
+                            std::ptr::null(),
+                            &mut csz,
+                            &mut cpdata,
+                            &mut cvtype,
+                        ) == 0
+                            && !cpdata.is_null()
+                        {
+                            let conn = &*(cpdata as *const WLAN_CONNECTION_ATTRIBUTES);
+                            if conn.isState == 1 {
+                                is_connected = true;
+                                cand.radio_on = true;
+                                let profile = from_wide_slice(&conn.strProfileName);
+                                let ssid =
+                                    ssid_to_string(&conn.wlanAssociationAttributes.dot11Ssid);
+                                cand.connected_ssid =
+                                    if !ssid.is_empty() { ssid } else { profile };
+                                cand.signal_pct =
+                                    conn.wlanAssociationAttributes.wlanSignalQuality.min(100);
+                                cand.rx_mbps = conn.wlanAssociationAttributes.ulRxRate / 1000;
+                                cand.phy_label =
+                                    phy_name(conn.wlanAssociationAttributes.dot11PhyType)
+                                        .to_string();
+                            }
+                            free_mem(cpdata);
+                        }
                     }
 
-                    // Query current connection (opcode 7 = wlan_intf_opcode_current_connection)
-                    let mut csz = 0u32;
-                    let mut cpdata: *mut c_void = std::ptr::null_mut();
-                    let mut cvtype = 0i32;
-                    if qif(
-                        client,
-                        &first.InterfaceGuid,
-                        7,
-                        std::ptr::null(),
-                        &mut csz,
-                        &mut cpdata,
-                        &mut cvtype,
-                    ) == 0
-                        && !cpdata.is_null()
-                    {
-                        let conn = &*(cpdata as *const WLAN_CONNECTION_ATTRIBUTES);
-                        if conn.isState == 1 {
-                            info.radio_on = true;
-                            let profile = from_wide_slice(&conn.strProfileName);
-                            let ssid = ssid_to_string(&conn.wlanAssociationAttributes.dot11Ssid);
-                            info.connected_ssid = if !ssid.is_empty() { ssid } else { profile };
-                            info.signal_pct = conn.wlanAssociationAttributes.wlanSignalQuality.min(100);
-                            info.rx_mbps = conn.wlanAssociationAttributes.ulRxRate / 1000;
-                            info.phy_label = phy_name(conn.wlanAssociationAttributes.dot11PhyType).to_string();
-                        }
-                        free_mem(cpdata);
+                    let desc_low = cand.interface_desc.to_lowercase();
+                    let score = (if is_connected { 100 } else { 0 })
+                        + (if cand.radio_on { 40 } else { 0 })
+                        + (if desc_low.contains("virtual") { -20 } else { 10 });
+                    if score > best_score {
+                        best_score = score;
+                        best_info = cand;
+                        best_guid = Some(iface.InterfaceGuid);
                     }
                 }
 
-                // Visible / saved networks
+                info = best_info;
+
+                // Visible / saved networks for chosen interface
                 if include_networks && info.radio_on {
-                    if let Some(get_nets) = api.get_nets {
+                    if let (Some(get_nets), Some(guid)) = (api.get_nets, best_guid) {
                         let mut nptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-                        if get_nets(client, &first.InterfaceGuid, 2, std::ptr::null(), &mut nptr) == 0
+                        if get_nets(client, &guid, 2, std::ptr::null(), &mut nptr) == 0
                             && !nptr.is_null()
                         {
                             let ncount = (*nptr).dwNumberOfItems as usize;
@@ -1103,7 +1130,8 @@ pub fn query_wifi_details(include_networks: bool) -> WifiStatusInfo {
                                     continue;
                                 }
                                 let prof = from_wide_slice(&net.strProfileName);
-                                let connected = (net.dwFlags & 1) != 0 || ssid == info.connected_ssid;
+                                let connected =
+                                    (net.dwFlags & 1) != 0 || ssid == info.connected_ssid;
                                 let saved = !prof.is_empty() || (net.dwFlags & 2) != 0;
                                 let sig = net.wlanSignalQuality.min(100);
                                 let item = WifiNetworkInfo {
@@ -1119,7 +1147,8 @@ pub fn query_wifi_details(include_networks: bool) -> WifiStatusInfo {
                                 {
                                     if item.connected
                                         || (!existing.connected && item.saved && !existing.saved)
-                                        || (item.saved == existing.saved && item.signal_pct > existing.signal_pct)
+                                        || (item.saved == existing.saved
+                                            && item.signal_pct > existing.signal_pct)
                                     {
                                         *existing = item;
                                     }
@@ -1135,6 +1164,12 @@ pub fn query_wifi_details(include_networks: bool) -> WifiStatusInfo {
             free_mem(list_ptr as *const c_void);
         }
         close_h(client, std::ptr::null());
+    }
+    if !info.present
+        && (hklm_key_exists("SYSTEM\\CurrentControlSet\\Services\\WlanSvc\\Parameters")
+            || hklm_key_exists("SYSTEM\\CurrentControlSet\\Services\\NativeWifiP"))
+    {
+        info.present = true;
     }
 
     info.networks.sort_by(|a, b| {
@@ -1170,7 +1205,30 @@ pub fn set_wifi_radio(enable: bool) -> bool {
             let count = (*list_ptr).dwNumberOfItems as usize;
             for i in 0..count {
                 let info = &*(*list_ptr).InterfaceInfo.as_ptr().add(i);
-                for phy_idx in 0..2u32 {
+                let mut n_phys = 2u32;
+                if let Some(qif) = api.query_if {
+                    let mut sz = 0u32;
+                    let mut pdata: *mut c_void = std::ptr::null_mut();
+                    let mut vtype = 0i32;
+                    if qif(
+                        client,
+                        &info.InterfaceGuid,
+                        4,
+                        std::ptr::null(),
+                        &mut sz,
+                        &mut pdata,
+                        &mut vtype,
+                    ) == 0
+                        && !pdata.is_null()
+                    {
+                        let rstate = &*(pdata as *const WLAN_RADIO_STATE);
+                        if rstate.dwNumberOfPhys > 0 {
+                            n_phys = rstate.dwNumberOfPhys.min(8);
+                        }
+                        free_mem(pdata);
+                    }
+                }
+                for phy_idx in 0..n_phys {
                     let rs = WLAN_PHY_RADIO_STATE {
                         dwPhyIndex: phy_idx,
                         dot11SoftwareRadioState: if enable { 1 } else { 2 },
@@ -1194,6 +1252,33 @@ pub fn set_wifi_radio(enable: bool) -> bool {
         close_h(client, std::ptr::null());
         ok
     }
+}
+
+pub fn set_wifi_radio_async(turn_on: bool, notify_hwnd: HWND) {
+    let hwnd_raw = notify_hwnd as isize;
+    std::thread::spawn(move || {
+        let fast_ok = set_wifi_radio(turn_on);
+        let fast_matched = fast_ok && {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            query_wifi_details(false).radio_on == turn_on
+        };
+        if !fast_matched {
+            run_winrt_radio_power("WiFi", turn_on);
+            for _ in 0..5 {
+                if query_wifi_details(false).radio_on == turn_on {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            }
+        }
+        crate::apps::refresh_hw_summary_sync_public();
+        unsafe {
+            let hwnd = hwnd_raw as HWND;
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                PostMessageW(hwnd, WM_APP_HW_REFRESH, 0, 0);
+            }
+        }
+    });
 }
 
 pub fn trigger_wifi_scan() -> bool {
@@ -1426,6 +1511,11 @@ fn bt_api() -> &'static BtApi {
 
 pub fn query_bluetooth_status() -> BluetoothStatusInfo {
     let mut out = BluetoothStatusInfo::default();
+    if hklm_key_exists("SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices")
+        || hklm_key_exists("SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters")
+    {
+        out.present = true;
+    }
     let api = bt_api();
     let (Some(first_radio), Some(close_radio)) = (api.find_first_radio, api.find_radio_close)
     else {
@@ -1581,27 +1671,121 @@ pub fn toggle_bt_device_audio(address: u64, connect: bool) -> bool {
     }
 }
 
+fn run_winrt_radio_power(kind: &str, turn_on: bool) {
+    let state_str = if turn_on { "On" } else { "Off" };
+    // Properly request WinRT Radio access AND pass explicit WindowsRuntime ContentType on enums/types
+    // so both Wi-Fi and Bluetooth enable/disable cleanly on Windows 11 without elevation.
+    let script = format!(
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+         $radioCls = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]; \
+         $accType = [Windows.Devices.Radios.RadioAccessStatus,Windows.Devices.Radios,ContentType=WindowsRuntime]; \
+         $stateType = [Windows.Devices.Radios.RadioState,Windows.Devices.Radios,ContentType=WindowsRuntime]; \
+         $listType = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]; \
+         $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
+         $accOp = $radioCls::RequestAccessAsync(); \
+         $tAcc = $asTask.MakeGenericMethod($accType).Invoke($null, @($accOp)); $tAcc.Wait(); \
+         $op = $radioCls::GetRadiosAsync(); \
+         $t = $asTask.MakeGenericMethod($listType).Invoke($null, @($op)); $t.Wait(); \
+         foreach ($r in $t.Result) {{ if ($r.Kind.ToString() -eq '{kind}') {{ $s = $r.SetStateAsync($stateType::{state_str}); $t2 = $asTask.MakeGenericMethod($accType).Invoke($null, @($s)); $t2.Wait() }} }}"
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
+}
+
 pub fn set_bt_radio_power_async(turn_on: bool, notify_hwnd: HWND) {
     let hwnd_raw = notify_hwnd as isize;
     std::thread::spawn(move || {
-        let state_str = if turn_on { "On" } else { "Off" };
-        let script = format!(
-            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-             $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
-             $op = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]::GetRadiosAsync(); \
-             $t = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($op)); \
-             $t.Wait(); \
-             foreach ($r in $t.Result) {{ if ($r.Kind -eq 'Bluetooth') {{ $s = $r.SetStateAsync('{state_str}'); $t2 = $asTask.MakeGenericMethod([Windows.Devices.Radios.RadioAccessStatus]).Invoke($null, @($s)); $t2.Wait() }} }}"
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output();
+        run_winrt_radio_power("Bluetooth", turn_on);
+        for _ in 0..6 {
+            if query_bluetooth_status().radio_on == turn_on {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+        crate::apps::refresh_hw_summary_sync_public();
         unsafe {
             let hwnd = hwnd_raw as HWND;
             if !hwnd.is_null() && IsWindow(hwnd) != 0 {
                 PostMessageW(hwnd, WM_APP_HW_REFRESH, 0, 0);
             }
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Windows Action Center Toast Listener (WinRT UserNotificationListener)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WinToastRecord {
+    pub win_id: u32,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+}
+
+pub fn query_windows_toasts_sync() -> Vec<WinToastRecord> {
+    let script = "\
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+        $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
+        $unl = [Windows.UI.Notifications.Management.UserNotificationListener,Windows.UI,ContentType=WindowsRuntime]::Current; \
+        $accT = [Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus,Windows.UI.Notifications.Management,ContentType=WindowsRuntime]; \
+        $listT = [System.Collections.Generic.IReadOnlyList[Windows.UI.Notifications.UserNotification]]; \
+        $t0 = $asTask.MakeGenericMethod($accT).Invoke($null, @($unl.RequestAccessAsync())); $t0.Wait(); \
+        if ($t0.Result -eq 'Allowed') { \
+            $t1 = $asTask.MakeGenericMethod($listT).Invoke($null, @($unl.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast))); $t1.Wait(); \
+            foreach ($n in ($t1.Result | Select-Object -First 12)) { \
+                $app = ($n.AppInfo.DisplayInfo.DisplayName -replace '[\\t\\r\\n]+', ' '); \
+                $lines = @($n.Notification.Visual.Bindings | Select-Object -First 1 | ForEach-Object { $_.GetTextElements() | ForEach-Object { ($_.Text -replace '[\\t\\r\\n]+', ' ') } }); \
+                $title = if ($lines.Count -gt 0) { $lines[0] } else { 'Notification' }; \
+                $body = if ($lines.Count -gt 1) { ($lines[1..($lines.Count-1)] -join ' • ') } else { '' }; \
+                Write-Output (\"$($n.Id)`t$app`t$title`t$body\") \
+            } \
+        }";
+    let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut res = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 3 {
+            if let Ok(win_id) = parts[0].trim().parse::<u32>() {
+                res.push(WinToastRecord {
+                    win_id,
+                    app: parts[1].trim().to_string(),
+                    title: parts[2].trim().to_string(),
+                    body: parts.get(3).map(|s| s.trim()).unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+    res
+}
+
+pub fn dismiss_windows_toast_async(win_id: Option<u32>) {
+    std::thread::spawn(move || {
+        let action = match win_id {
+            Some(id) => format!("$unl.RemoveNotification({})", id),
+            None => "$unl.ClearNotifications()".to_string(),
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+             $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
+             $unl = [Windows.UI.Notifications.Management.UserNotificationListener,Windows.UI,ContentType=WindowsRuntime]::Current; \
+             $accT = [Windows.UI.Notifications.Management.UserNotificationListenerAccessStatus,Windows.UI.Notifications.Management,ContentType=WindowsRuntime]; \
+             $t0 = $asTask.MakeGenericMethod($accT).Invoke($null, @($unl.RequestAccessAsync())); $t0.Wait(); \
+             if ($t0.Result -eq 'Allowed') {{ {action} }}"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output();
     });
 }

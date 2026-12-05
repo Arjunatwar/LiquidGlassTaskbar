@@ -14,6 +14,13 @@ const TIMER_DRAWER_ANIM: usize = 2;
 
 const COLS: usize = 6;
 
+pub enum DrawerMouseEvent {
+    None,
+    DragMove { label: String, sx: i32, sy: i32 },
+    DragEnd { app: PinnedApp, sx: i32, sy: i32 },
+    DragCancel,
+}
+
 pub struct AppDrawer {
     pub backdrop_hwnd: HWND,
     pub surface_hwnd: HWND,
@@ -24,6 +31,7 @@ pub struct AppDrawer {
     query: String,
     scroll_row: usize,
     hovered_idx: Option<usize>,
+    drag_item: Option<(usize, f32, f32, bool)>,
     scale: f32,
     win_x: i32,
     win_y: i32,
@@ -69,6 +77,7 @@ impl AppDrawer {
             query: String::new(),
             scroll_row: 0,
             hovered_idx: None,
+            drag_item: None,
             scale: 1.0,
             win_x: 0,
             win_y: 0,
@@ -166,6 +175,13 @@ impl AppDrawer {
     pub fn set_catalog(&mut self, apps: Vec<InstalledApp>) {
         self.all_apps = apps;
         self.apply_filter();
+    }
+
+    pub fn sync_pinned_ids(&mut self, cfg: &AppConfig, icons: &mut IconCache) {
+        self.pinned_ids = cfg.pinned_apps.iter().map(|p| p.id.clone()).collect();
+        if self.visible {
+            self.redraw(icons);
+        }
     }
 
     pub fn hide(&mut self) {
@@ -431,6 +447,14 @@ impl AppDrawer {
         };
         let total_count = self.filtered.len();
         let scroll_row = self.scroll_row;
+        let drag_active = match self.drag_item {
+            Some((fi, _, _, true)) => self
+                .filtered
+                .get(fi)
+                .and_then(|&ai| self.all_apps.get(ai))
+                .map(|app| (fi, app.name.as_str())),
+            _ => None,
+        };
 
         self.surface.render_with_glass(
             self.win_w,
@@ -515,12 +539,12 @@ impl AppDrawer {
                 );
                 draw_text(
                     gfx,
-                    &format!("{} apps • Right-click to Pin", total_count),
+                    &format!("{} apps • Drag or Right-click to Pin", total_count),
                     &hint_font,
                     RectF {
-                        X: self.pad + pill_w - 216.0 * s,
+                        X: self.pad + pill_w - 240.0 * s,
                         Y: sy,
-                        Width: 192.0 * s,
+                        Width: 216.0 * s,
                         Height: sh,
                     },
                     palette.text_secondary,
@@ -544,7 +568,8 @@ impl AppDrawer {
                     let cx = gx + col as f32 * cell_w;
                     let cy = gy + row as f32 * cell_h;
 
-                    if hovered == Some(*fi) {
+                    let is_drag_tile = drag_active.map_or(false, |(dfi, _)| dfi == *fi);
+                    if hovered == Some(*fi) || is_drag_tile {
                         fill_round_rect(
                             gfx,
                             cx + 4.0 * s,
@@ -552,7 +577,11 @@ impl AppDrawer {
                             cell_w - 8.0 * s,
                             cell_h - 4.0 * s,
                             16.0 * s,
-                            argb(60, 255, 255, 255),
+                            if is_drag_tile {
+                                argb(88, 255, 255, 255)
+                            } else {
+                                argb(60, 255, 255, 255)
+                            },
                         );
                         draw_round_rect(
                             gfx,
@@ -561,8 +590,12 @@ impl AppDrawer {
                             cell_w - 8.0 * s,
                             cell_h - 4.0 * s,
                             16.0 * s,
-                            argb(130, 255, 255, 255),
-                            1.0 * s,
+                            if is_drag_tile {
+                                palette.accent
+                            } else {
+                                argb(130, 255, 255, 255)
+                            },
+                            if is_drag_tile { 1.6 * s } else { 1.0 * s },
                         );
                     }
 
@@ -623,6 +656,35 @@ impl AppDrawer {
                         argb(180, 255, 255, 255),
                     );
                 }
+
+                if let Some((_, drag_name)) = drag_active {
+                    let bw = (pill_w - 48.0 * s).min(360.0 * s);
+                    let bh = 28.0 * s;
+                    let bx = self.pad + (pill_w - bw) * 0.5;
+                    let by = self.pad + pill_h - bh - 10.0 * s;
+                    fill_round_rect(gfx, bx, by, bw, bh, bh * 0.5, argb(226, 20, 26, 40));
+                    draw_round_rect(gfx, bx, by, bw, bh, bh * 0.5, palette.accent, 1.3 * s);
+                    let df = GpFontGuard::new(
+                        "Segoe UI Variable Text",
+                        11.0 * s,
+                        true,
+                        STRING_ALIGNMENT_CENTER,
+                        STRING_ALIGNMENT_CENTER,
+                        true,
+                    );
+                    draw_text(
+                        gfx,
+                        &format!("Drag down onto Dock to Pin • {}", drag_name),
+                        &df,
+                        RectF {
+                            X: bx + 8.0 * s,
+                            Y: by,
+                            Width: bw - 16.0 * s,
+                            Height: bh,
+                        },
+                        argb(255, 255, 255, 255),
+                    );
+                }
             },
         );
 
@@ -649,11 +711,78 @@ impl AppDrawer {
         }
     }
 
-    pub fn handle_mouse_move(&mut self, px: i32, py: i32, icons: &mut IconCache) {
+    pub fn handle_mouse_down(&mut self, px: i32, py: i32) {
+        self.drag_item = self.hit_test_item(px, py).map(|fi| (fi, px as f32, py as f32, false));
+    }
+
+    pub fn handle_mouse_move(&mut self, px: i32, py: i32, icons: &mut IconCache) -> DrawerMouseEvent {
+        if let Some((fi, sx, sy, mut active)) = self.drag_item {
+            if !active && (px as f32 - sx).hypot(py as f32 - sy) > 7.0 * self.scale {
+                active = true;
+                if let Some(ref mut slot) = self.drag_item {
+                    slot.3 = true;
+                }
+                unsafe { SetCapture(self.surface_hwnd) };
+                self.redraw(icons);
+            }
+            if active {
+                let mut pt = POINT { x: px, y: py };
+                unsafe { ClientToScreen(self.surface_hwnd, &mut pt) };
+                let label = self
+                    .filtered
+                    .get(fi)
+                    .and_then(|&ai| self.all_apps.get(ai))
+                    .map(|a| format!("Pin: {}", a.name))
+                    .unwrap_or_else(|| "Pin to Dock".to_string());
+                return DrawerMouseEvent::DragMove {
+                    label,
+                    sx: pt.x,
+                    sy: pt.y,
+                };
+            }
+        }
         let hit = self.hit_test_item(px, py);
         if hit != self.hovered_idx {
             self.hovered_idx = hit;
             self.redraw(icons);
+        }
+        DrawerMouseEvent::None
+    }
+
+    pub fn handle_mouse_up(&mut self, px: i32, py: i32, icons: &mut IconCache) -> DrawerMouseEvent {
+        if let Some((fi, _, _, active)) = self.drag_item.take() {
+            if active {
+                unsafe { ReleaseCapture() };
+                self.redraw(icons);
+                let mut pt = POINT { x: px, y: py };
+                unsafe { ClientToScreen(self.surface_hwnd, &mut pt) };
+                if let Some(&ai) = self.filtered.get(fi) {
+                    if let Some(app) = self.all_apps.get(ai) {
+                        return DrawerMouseEvent::DragEnd {
+                            app: PinnedApp {
+                                id: normalize_app_id(&app.target, app.is_aumid),
+                                name: app.name.clone(),
+                                target: app.target.clone(),
+                                is_aumid: app.is_aumid,
+                            },
+                            sx: pt.x,
+                            sy: pt.y,
+                        };
+                    }
+                }
+                return DrawerMouseEvent::DragCancel;
+            }
+        }
+        self.handle_click(px, py);
+        DrawerMouseEvent::None
+    }
+
+    pub fn handle_capture_changed(&mut self, icons: &mut IconCache) -> DrawerMouseEvent {
+        if self.drag_item.take().is_some() {
+            self.redraw(icons);
+            DrawerMouseEvent::DragCancel
+        } else {
+            DrawerMouseEvent::None
         }
     }
 
@@ -785,6 +914,7 @@ unsafe extern "system" fn surface_wnd_proc(
     if msg == WM_ACTIVATE && (wparam & 0xFFFF) == 0 {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppDrawer;
         if !ptr.is_null() {
+            (*ptr).drag_item = None;
             (*ptr).hide();
         }
         return 0;
@@ -809,8 +939,8 @@ unsafe extern "system" fn surface_wnd_proc(
             return TRUE as LRESULT;
         }
         match msg {
-            WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR
-            | WM_KEYDOWN | WM_TIMER => {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL
+            | WM_CHAR | WM_KEYDOWN | WM_TIMER | WM_CAPTURECHANGED => {
                 PostMessageW(
                     notify,
                     DRAWER_FWD_BASE + (msg & 0x3FF),

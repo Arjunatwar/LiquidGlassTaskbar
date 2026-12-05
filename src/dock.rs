@@ -4,7 +4,7 @@ use crate::apps::{
 };
 use crate::config::{AppConfig, DockSize, GlassQuality, PinnedApp, TaskbarStyle};
 use crate::glass::{
-    argb, draw_android_drawer_icon, draw_android_nav_icon, draw_app_icon,
+    argb, draw_android_drawer_icon, draw_android_nav_icon, draw_app_icon, draw_glyph_bell,
     draw_mac_launchpad_icon, draw_mac_trash_icon, draw_round_rect, draw_search_icon,
     draw_status_cluster_icons, draw_text, draw_win_taskview_icon, draw_windows_logo_icon,
     fill_round_rect, measure_text_width, GlassAppearance, GpBrushGuard, GpFontGuard,
@@ -12,6 +12,8 @@ use crate::glass::{
 };
 use crate::win32::*;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub const TIMER_ANIM: usize = 1;
 pub const WM_APP_OPEN_STUDIO: u32 = WM_APP + 10;
@@ -25,7 +27,25 @@ pub const WM_APP_DOCK_APP_CLICK: u32 = WM_APP + 17; // wparam=idx, lparam: 0=foc
 pub const WM_APP_TOGGLE_GLASS_QUALITY: u32 = WM_APP + 18;
 pub const WM_APP_VOLUME_DELTA: u32 = WM_APP + 19;
 pub const WM_APP_OPEN_GLASS_CONTROLLER: u32 = WM_APP + 21;
+pub const WM_APP_TOGGLE_NOTIFICATIONS: u32 = WM_APP + 22;
+pub const WM_APP_DOCK_DROP_PIN: u32 = WM_APP + 23;
+pub const WM_APP_DOCK_REORDER: u32 = WM_APP + 24;
+pub const WM_APP_DOCK_OLE_DRAG_OVER: u32 = WM_APP + 25;
 pub const DOCK_FWD_BASE: u32 = WM_APP + 0x2000;
+
+static DOCK_PENDING_DROPS: OnceLock<Mutex<Vec<(String, Option<(i32, i32)>)>>> = OnceLock::new();
+static DOCK_OLE_DRAG_PREVIEW: OnceLock<Mutex<Option<(i32, i32, String)>>> = OnceLock::new();
+
+pub fn take_pending_dock_drops() -> Vec<(String, Option<(i32, i32)>)> {
+    let lock = DOCK_PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+pub fn peek_ole_drag_preview() -> Option<(i32, i32, String)> {
+    let lock = DOCK_OLE_DRAG_PREVIEW.get_or_init(|| Mutex::new(None));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 #[derive(Clone)]
 pub enum DockItemKind {
@@ -50,6 +70,7 @@ struct LayoutItem {
     tooltip: String,
     hover: f32,
     bounce: f32,
+    drag_shift: f32,
 }
 
 pub struct DockController {
@@ -66,6 +87,7 @@ pub struct DockController {
     win_w: i32,
     win_h: i32,
     pill_rect: RectF,
+    bell_rect: RectF,
     pill_radius: f32,
     hovered_item: Option<usize>,
     mouse_inside: bool,
@@ -84,6 +106,16 @@ pub struct DockController {
     last_leave_ms: u64,
     visible: bool,
     status: SystemStatus,
+    notif_unread: usize,
+    notif_dnd: bool,
+    drag_drop_x: Option<f32>,
+    last_drag_drop_x: f32,
+    drag_drop_label: Option<String>,
+    drag_anim: f32,
+    drag_press: Option<(usize, f32, f32, bool)>,
+    drag_current_x: f32,
+    drag_target_slot: usize,
+    drop_target_ptr: *mut c_void,
     last_cfg_style: TaskbarStyle,
     last_pill_sig: (i32, i32, i32, i32, bool),
     last_shown_rect: (i32, i32, i32, i32),
@@ -93,6 +125,16 @@ pub struct DockController {
 impl Drop for DockController {
     fn drop(&mut self) {
         self.stop_anim_timer();
+        if !self.drop_target_ptr.is_null() {
+            unsafe {
+                if !self.surface_hwnd.is_null() {
+                    let _ = RevokeDragDrop(self.surface_hwnd);
+                }
+                let dt = self.drop_target_ptr as *mut DockDropTarget;
+                let _ = dt_release(dt);
+            }
+            self.drop_target_ptr = std::ptr::null_mut();
+        }
     }
 }
 
@@ -112,6 +154,7 @@ impl DockController {
             win_w: 400,
             win_h: 110,
             pill_rect: RectF::default(),
+            bell_rect: RectF::default(),
             pill_radius: 22.0,
             hovered_item: None,
             mouse_inside: false,
@@ -130,6 +173,16 @@ impl DockController {
             last_leave_ms: 0,
             visible: false,
             status: SystemStatus::query_fast(),
+            notif_unread: 0,
+            notif_dnd: false,
+            drag_drop_x: None,
+            last_drag_drop_x: 200.0,
+            drag_drop_label: None,
+            drag_anim: 0.0,
+            drag_press: None,
+            drag_current_x: 0.0,
+            drag_target_slot: 0,
+            drop_target_ptr: std::ptr::null_mut(),
             last_cfg_style: TaskbarStyle::Stock,
             last_pill_sig: (0, 0, 0, 0, false),
             last_shown_rect: (0, 0, 0, 0),
@@ -207,8 +260,119 @@ impl DockController {
 
             dock.backdrop_hwnd = bd;
             dock.surface_hwnd = sf;
+
+            allow_drag_drop_messages(sf);
+            let dt = DockDropTarget::new_raw(notify_hwnd, sf);
+            if RegisterDragDrop(sf, dt as *mut c_void) == 0 {
+                dock.drop_target_ptr = dt as *mut c_void;
+            } else {
+                let _ = dt_release(dt);
+                DragAcceptFiles(sf, TRUE);
+            }
         }
         dock
+    }
+
+    pub fn set_notif_badge(&mut self, unread: usize, dnd: bool, cfg: &AppConfig) {
+        if self.notif_unread != unread || self.notif_dnd != dnd {
+            self.notif_unread = unread;
+            self.notif_dnd = dnd;
+            if self.visible && cfg.style.is_custom_dock() {
+                self.render(cfg);
+            }
+        }
+    }
+
+    fn pinned_items_info(&self) -> Vec<(usize, usize, f32, f32)> {
+        let mut out = Vec::new();
+        let mut ord = 0usize;
+        for (i, it) in self.items.iter().enumerate() {
+            if let DockItemKind::App(eidx) = it.kind {
+                if self.entries.get(eidx).map_or(false, |e| e.is_pinned) {
+                    out.push((i, ord, it.x, it.w));
+                    ord += 1;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn compute_drop_insert_slot(&self, px_local: f32) -> (usize, f32) {
+        let pinned = self.pinned_items_info();
+        if pinned.is_empty() {
+            let fallback_x = self
+                .items
+                .iter()
+                .find(|it| matches!(it.kind, DockItemKind::Divider | DockItemKind::StatusPill))
+                .map(|it| it.x + 2.0 * self.scale)
+                .unwrap_or(self.pill_rect.X + self.pill_rect.Width * 0.45);
+            return (0, fallback_x);
+        }
+        for (idx, (_, ord, x, w)) in pinned.iter().enumerate() {
+            let cx = x + w * 0.5;
+            if px_local < cx {
+                let slot_x = if idx == 0 {
+                    (*x - 7.0 * self.scale).max(self.pill_rect.X + 18.0 * self.scale)
+                } else {
+                    let (_, _, px0, pw0) = pinned[idx - 1];
+                    0.5 * ((px0 + pw0) + *x)
+                };
+                return (*ord, slot_x);
+            }
+        }
+        let (_, _, lx, lw) = pinned[pinned.len() - 1];
+        (pinned.len(), lx + lw + 7.0 * self.scale)
+    }
+
+    fn is_screen_in_drop_corridor(&self, sx: i32, sy: i32) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let pad_x = (28.0 * self.scale).round() as i32;
+        let top = self.win_y + self.pill_rect.Y.round() as i32 - (44.0 * self.scale).round() as i32;
+        let bottom = self.mon_rect.bottom.max(self.win_y + self.win_h) + 10;
+        sx >= self.win_x - pad_x
+            && sx <= self.win_x + self.win_w + pad_x
+            && sy >= top
+            && sy <= bottom
+    }
+
+    pub fn pin_slot_at_screen(&self, sx: i32, sy: i32) -> Option<usize> {
+        if !self.is_screen_in_drop_corridor(sx, sy) {
+            return None;
+        }
+        let local_x = (sx - self.win_x) as f32;
+        Some(self.compute_drop_insert_slot(local_x).0)
+    }
+
+    pub fn set_drag_hover_screen(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        label: Option<&str>,
+        cfg: &AppConfig,
+    ) -> bool {
+        if !self.is_screen_in_drop_corridor(sx, sy) {
+            self.clear_drag_hover(cfg);
+            return false;
+        }
+        let local_x = (sx - self.win_x) as f32;
+        let (_, slot_x) = self.compute_drop_insert_slot(local_x);
+        self.drag_drop_x = Some(slot_x);
+        self.last_drag_drop_x = slot_x;
+        self.drag_drop_label = label.map(|s| s.to_string());
+        self.ensure_anim_timer();
+        self.render(cfg);
+        true
+    }
+
+    pub fn clear_drag_hover(&mut self, cfg: &AppConfig) {
+        if self.drag_drop_x.is_some() || self.drag_drop_label.is_some() {
+            self.drag_drop_x = None;
+            self.drag_drop_label = None;
+            self.ensure_anim_timer();
+            self.render(cfg);
+        }
     }
 
     pub fn dock_pill_top_screen_y(&self) -> i32 {
@@ -522,10 +686,11 @@ impl DockController {
             } else {
                 76.0 * s
             };
-            (62.0 * s + extra_bat + clock_w).round()
+            (86.0 * s + extra_bat + clock_w).round()
         } else {
             0.0
         };
+        self.bell_rect = RectF::default();
 
         match cfg.style {
             TaskbarStyle::Mac => {
@@ -555,6 +720,7 @@ impl DockController {
                     tooltip: "Launchpad (All Apps)".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += slot;
 
@@ -567,6 +733,7 @@ impl DockController {
                     tooltip: String::new(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += 14.0 * s;
 
@@ -585,6 +752,7 @@ impl DockController {
                         tooltip: tip,
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += slot;
                 }
@@ -598,19 +766,29 @@ impl DockController {
                     tooltip: String::new(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += 14.0 * s;
 
                 if cfg.show_status_pill {
+                    let st_y = top_headroom + 9.0 * s;
+                    let st_h = bar_h - 18.0 * s;
+                    self.bell_rect = RectF {
+                        X: cx + status_w - 26.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 22.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     items.push(LayoutItem {
                         kind: DockItemKind::StatusPill,
                         x: cx,
-                        y: top_headroom + 9.0 * s,
+                        y: st_y,
                         w: status_w,
-                        h: bar_h - 18.0 * s,
-                        tooltip: "Quick Settings & Clock".to_string(),
+                        h: st_h,
+                        tooltip: "Quick Settings & Notifications".to_string(),
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += status_w + 10.0 * s;
                 }
@@ -624,6 +802,7 @@ impl DockController {
                     tooltip: "Recycle Bin".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += icon_sz + 20.0 * s;
 
@@ -675,6 +854,7 @@ impl DockController {
                     tooltip: "App Drawer".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += tile_sz + 10.0 * s;
 
@@ -691,6 +871,7 @@ impl DockController {
                         tooltip: tip.to_string(),
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += nav_sz + 4.0 * s;
                 }
@@ -704,6 +885,7 @@ impl DockController {
                     tooltip: String::new(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += 16.0 * s;
 
@@ -720,6 +902,7 @@ impl DockController {
                             tooltip: String::new(),
                             hover: 0.0,
                             bounce: 0.0,
+                            drag_shift: 0.0,
                         });
                         cx += 14.0 * s;
                     }
@@ -737,6 +920,7 @@ impl DockController {
                         tooltip: tip,
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += slot;
                 }
@@ -751,18 +935,28 @@ impl DockController {
                         tooltip: String::new(),
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += 14.0 * s;
 
+                    let st_y = top_headroom + 9.0 * s;
+                    let st_h = bar_h - 18.0 * s;
+                    self.bell_rect = RectF {
+                        X: cx + status_w - 26.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 22.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     items.push(LayoutItem {
                         kind: DockItemKind::StatusPill,
                         x: cx,
-                        y: top_headroom + 9.0 * s,
+                        y: st_y,
                         w: status_w,
-                        h: bar_h - 18.0 * s,
+                        h: st_h,
                         tooltip: "Quick Settings".to_string(),
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += status_w + 14.0 * s;
                 } else if !self.entries.is_empty() {
@@ -815,6 +1009,7 @@ impl DockController {
                     tooltip: "Apps / Start (Shift-click for Win11 Start)".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += slot;
 
@@ -827,6 +1022,7 @@ impl DockController {
                     tooltip: "Search (Win+S)".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += slot;
 
@@ -839,6 +1035,7 @@ impl DockController {
                     tooltip: "Task View (Win+Tab)".to_string(),
                     hover: 0.0,
                     bounce: 0.0,
+                    drag_shift: 0.0,
                 });
                 cx += slot;
 
@@ -857,21 +1054,32 @@ impl DockController {
                         tooltip: tip,
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                     cx += slot;
                 }
 
                 // Right system tray pill
                 if cfg.show_status_pill {
+                    let st_x = side_pad + pill_w - status_w - 12.0 * s;
+                    let st_y = top_headroom + 9.0 * s;
+                    let st_h = bar_h - 18.0 * s;
+                    self.bell_rect = RectF {
+                        X: st_x + status_w - 26.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 22.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     items.push(LayoutItem {
                         kind: DockItemKind::StatusPill,
-                        x: side_pad + pill_w - status_w - 12.0 * s,
-                        y: top_headroom + 9.0 * s,
+                        x: st_x,
+                        y: st_y,
                         w: status_w,
-                        h: bar_h - 18.0 * s,
-                        tooltip: "Quick Settings & Clock".to_string(),
+                        h: st_h,
+                        tooltip: "Quick Settings & Notifications".to_string(),
                         hover: 0.0,
                         bounce: 0.0,
+                        drag_shift: 0.0,
                     });
                 }
 
@@ -967,12 +1175,32 @@ impl DockController {
         let spot_w = self.spot_w;
         let spot_alpha = self.spot_alpha;
         let tip_alpha = self.tip_alpha;
+        let bell_rect = self.bell_rect;
+        let notif_unread = self.notif_unread;
+        let notif_dnd = self.notif_dnd;
+        let drag_anim = self.drag_anim;
+        let drop_slot_x = self.drag_drop_x.unwrap_or(self.last_drag_drop_x);
+        let drop_label = self.drag_drop_label.as_deref();
+        let drag_press = self.drag_press;
+        let drag_current_x = self.drag_current_x;
+        let mouse_inside = self.mouse_inside;
+        let mouse_x = self.mouse_x;
+        let mouse_y = self.mouse_y;
+
+        let (dragged_item_idx, dragged_dx) = if let Some((deidx, px0, _, true)) = drag_press {
+            let item_i = items
+                .iter()
+                .position(|it| matches!(it.kind, DockItemKind::App(e) if e == deidx));
+            (item_i, drag_current_x - px0)
+        } else {
+            (None, 0.0)
+        };
 
         // Compute gentle horizontal wave push for Mac style inside static pill padding
         // so neighboring icons part cleanly WITHOUT mutating the backdrop/glass pill size.
         let n = items.len();
         let mut pushes = vec![0.0f32; n];
-        if style == TaskbarStyle::Mac {
+        if style == TaskbarStyle::Mac && dragged_item_idx.is_none() {
             let mut extras = vec![0.0f32; n];
             for (i, it) in items.iter().enumerate() {
                 if !matches!(it.kind, DockItemKind::Divider | DockItemKind::StatusPill) {
@@ -1009,7 +1237,12 @@ impl DockController {
                 let mut hovered_tip: Option<(f32, f32, &str)> = None;
 
                 // Subtle gliding spotlight behind hovered Mac item (follows horizontal wave push!)
-                if spot_alpha > 0.02 && spot_w > 4.0 && style == TaskbarStyle::Mac {
+                if spot_alpha > 0.02
+                    && spot_w > 4.0
+                    && style == TaskbarStyle::Mac
+                    && dragged_item_idx.is_none()
+                    && drag_anim < 0.05
+                {
                     let spot_shift = hovered_idx
                         .and_then(|hi| pushes.get(hi).copied())
                         .unwrap_or(0.0);
@@ -1027,10 +1260,72 @@ impl DockController {
                     );
                 }
 
-                for (idx, item) in items.iter().enumerate() {
-                    let h = item.hover;
-                    let bounce = item.bounce;
-                    let ix = item.x + pushes[idx];
+                // Glowing Liquid Glass Drop Insertion Slot when dragging a file or drawer app onto Dock
+                if drag_anim > 0.02 {
+                    let slot_w = (30.0 * s * drag_anim).max(4.0);
+                    let slot_h = pill.Height - 18.0 * s;
+                    let sx0 = (drop_slot_x - slot_w * 0.5)
+                        .clamp(pill.X + 8.0 * s, pill.X + pill.Width - slot_w - 8.0 * s);
+                    let sy0 = pill.Y + 9.0 * s;
+                    let slot_r = (13.0 * s).min(slot_w * 0.48);
+                    let ac_r = (palette.accent >> 16) & 0xFF;
+                    let ac_g = (palette.accent >> 8) & 0xFF;
+                    let ac_b = palette.accent & 0xFF;
+                    fill_round_rect(
+                        gfx,
+                        sx0,
+                        sy0,
+                        slot_w,
+                        slot_h,
+                        slot_r,
+                        argb((drag_anim * 68.0).round() as u8, ac_r as u8, ac_g as u8, ac_b as u8),
+                    );
+                    draw_round_rect(
+                        gfx,
+                        sx0,
+                        sy0,
+                        slot_w,
+                        slot_h,
+                        slot_r,
+                        argb((drag_anim * 220.0).round() as u8, ac_r as u8, ac_g as u8, ac_b as u8),
+                        (1.5 * s).max(1.1),
+                    );
+                    if drag_anim > 0.25 {
+                        let plus_cx = sx0 + slot_w * 0.5;
+                        let plus_cy = sy0 + slot_h * 0.5;
+                        let arm = 5.0 * s * drag_anim;
+                        let mut pen: *mut GpPen = std::ptr::null_mut();
+                        let pcol = argb((drag_anim * 245.0).round() as u8, 255, 255, 255);
+                        if (gdip().create_pen1)(pcol, (1.8 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0
+                            && !pen.is_null()
+                        {
+                            let _p = crate::glass::GpPenGuard(pen);
+                            (gdip().draw_line)(gfx, pen, plus_cx - arm, plus_cy, plus_cx + arm, plus_cy);
+                            (gdip().draw_line)(gfx, pen, plus_cx, plus_cy - arm, plus_cx, plus_cy + arm);
+                        }
+                        hovered_tip = Some((
+                            plus_cx,
+                            sy0 - 8.0 * s,
+                            drop_label.unwrap_or("Drop to Pin on Dock"),
+                        ));
+                    }
+                }
+
+                for pass in 0..2 {
+                    for (idx, item) in items.iter().enumerate() {
+                        let is_dragged = dragged_item_idx == Some(idx);
+                        if (pass == 0 && is_dragged) || (pass == 1 && !is_dragged) {
+                            continue;
+                        }
+                        let h = item.hover;
+                        let bounce = item.bounce;
+                        let mut ix = item.x + pushes[idx] + item.drag_shift;
+                        if is_dragged {
+                            ix = (item.x + dragged_dx).clamp(
+                                pill.X + 8.0 * s,
+                                pill.X + pill.Width - item.w - 8.0 * s,
+                            );
+                        }
 
                     match &item.kind {
                         DockItemKind::Divider => {
@@ -1079,7 +1374,9 @@ impl DockController {
                                 status.battery_charging,
                             );
                             let tx = ix + 11.0 * s + icons_w + 4.0 * s;
-                            let tw = (ix + item.w - 10.0 * s - tx).max(20.0 * s);
+                            let has_bell = bell_rect.Width > 2.0;
+                            let bell_reserve = if has_bell { 24.0 * s } else { 0.0 };
+                            let tw = (ix + item.w - bell_reserve - 7.0 * s - tx).max(20.0 * s);
                             if style == TaskbarStyle::WindowsGlass {
                                 let tfont = GpFontGuard::new(
                                     "Segoe UI Variable Text",
@@ -1143,6 +1440,73 @@ impl DockController {
                                     palette.text_primary,
                                 );
                             }
+                            if has_bell {
+                                let bx0 = ix + item.w - bell_reserve - 2.0 * s;
+                                fill_round_rect(
+                                    gfx,
+                                    bx0,
+                                    item.y + 7.0 * s,
+                                    1.2 * s,
+                                    item.h - 14.0 * s,
+                                    0.6 * s,
+                                    argb(72, 255, 255, 255),
+                                );
+                                let bell_cx = ix + item.w - 14.0 * s;
+                                let bell_cy = item.y + item.h * 0.5;
+                                let bell_hov = mouse_inside
+                                    && mouse_x >= bell_rect.X - 2.0 * s
+                                    && mouse_x <= bell_rect.X + bell_rect.Width + 2.0 * s
+                                    && mouse_y >= item.y
+                                    && mouse_y <= item.y + item.h;
+                                if bell_hov {
+                                    fill_round_rect(
+                                        gfx,
+                                        bell_cx - 10.5 * s,
+                                        bell_cy - 10.5 * s,
+                                        21.0 * s,
+                                        21.0 * s,
+                                        10.5 * s,
+                                        argb(56, 255, 255, 255),
+                                    );
+                                }
+                                let bell_col = if notif_dnd {
+                                    argb(235, 255, 198, 118)
+                                } else {
+                                    palette.text_primary
+                                };
+                                draw_glyph_bell(gfx, bell_cx, bell_cy, s * 0.88, bell_col);
+                                if notif_dnd {
+                                    fill_round_rect(
+                                        gfx,
+                                        bell_cx + 2.6 * s,
+                                        bell_cy - 6.2 * s,
+                                        5.4 * s,
+                                        5.4 * s,
+                                        2.7 * s,
+                                        argb(245, 255, 168, 72),
+                                    );
+                                } else if notif_unread > 0 {
+                                    fill_round_rect(
+                                        gfx,
+                                        bell_cx + 2.4 * s,
+                                        bell_cy - 6.4 * s,
+                                        6.2 * s,
+                                        6.2 * s,
+                                        3.1 * s,
+                                        palette.accent,
+                                    );
+                                    draw_round_rect(
+                                        gfx,
+                                        bell_cx + 2.4 * s,
+                                        bell_cy - 6.4 * s,
+                                        6.2 * s,
+                                        6.2 * s,
+                                        3.1 * s,
+                                        argb(230, 255, 255, 255),
+                                        0.9 * s,
+                                    );
+                                }
+                            }
                         }
                         _ => {
                             // Interactive Icon Item
@@ -1159,10 +1523,35 @@ impl DockController {
                                 }
                                 _ => (h * 0.05 + bounce * 0.06, h * 2.0 * s + bounce_lift * 0.6),
                             };
-                            let draw_sz = item.w * (1.0 + mag);
+                            let extra_drag_mag = if is_dragged { 0.11 } else { 0.0 };
+                            let extra_drag_lift = if is_dragged { 6.5 * s } else { 0.0 };
+                            let draw_sz = item.w * (1.0 + mag + extra_drag_mag);
                             let cx = ix + item.w * 0.5;
                             let dx = cx - draw_sz * 0.5;
-                            let dy = item.y + (item.h - draw_sz) - lift + (draw_sz - item.h) * 0.35;
+                            let dy = item.y + (item.h - draw_sz) - (lift + extra_drag_lift)
+                                + (draw_sz - item.h) * 0.35;
+
+                            if is_dragged {
+                                fill_round_rect(
+                                    gfx,
+                                    dx - 3.0 * s,
+                                    dy - 3.0 * s,
+                                    draw_sz + 6.0 * s,
+                                    draw_sz + 6.0 * s,
+                                    12.0 * s,
+                                    argb(58, 255, 255, 255),
+                                );
+                                draw_round_rect(
+                                    gfx,
+                                    dx - 3.0 * s,
+                                    dy - 3.0 * s,
+                                    draw_sz + 6.0 * s,
+                                    draw_sz + 6.0 * s,
+                                    12.0 * s,
+                                    palette.accent,
+                                    1.3 * s,
+                                );
+                            }
 
                             let mut is_running = false;
                             let mut is_focused = false;
@@ -1334,16 +1723,25 @@ impl DockController {
                                 );
                             }
 
-                            if hovered_idx == Some(idx) && !item.tooltip.is_empty() {
+                            if hovered_idx == Some(idx)
+                                && !item.tooltip.is_empty()
+                                && dragged_item_idx.is_none()
+                                && drag_anim < 0.25
+                            {
                                 hovered_tip = Some((cx, dy - 8.0 * s, item.tooltip.as_str()));
                             }
                         }
+                    }
                     }
                 }
 
                 // Floating Liquid Glass Tooltip Pill above hovered item (smooth rise + fade)
                 if let Some((cx, tip_bottom, text)) = hovered_tip {
-                    let ta = tip_alpha.clamp(0.0, 1.0);
+                    let ta = if drag_anim > 0.25 {
+                        drag_anim.clamp(0.0, 1.0)
+                    } else {
+                        tip_alpha.clamp(0.0, 1.0)
+                    };
                     if ta > 0.05 {
                         let tfont = GpFontGuard::new(
                             "Segoe UI Variable Text",
@@ -1507,13 +1905,48 @@ impl DockController {
             self.tip_alpha = damp(self.tip_alpha, 0.0, 22.0, dt);
         }
 
+        let drag_target = if self.drag_drop_x.is_some() { 1.0 } else { 0.0 };
+        self.drag_anim = damp(self.drag_anim, drag_target, 22.0, dt);
+
+        // Compute target drag_shift values for pinned reorder & external drop gap parting
+        let mut target_shifts = vec![0.0f32; self.items.len()];
+        if let Some((from_eidx, _, _, true)) = self.drag_press {
+            let pinned = self.pinned_items_info();
+            if pinned.len() >= 2 {
+                let step = pinned[1].2 - pinned[0].2;
+                if let Some(&(_, from_ord, _, _)) = pinned.iter().find(|&&(ii, _, _, _)| {
+                    matches!(self.items.get(ii).map(|x| &x.kind), Some(DockItemKind::App(e)) if *e == from_eidx)
+                }) {
+                    let target_ord = self.drag_target_slot.min(pinned.len() - 1);
+                    for &(ii, ord, _, _) in &pinned {
+                        if ord != from_ord {
+                            if from_ord < target_ord && ord > from_ord && ord <= target_ord {
+                                target_shifts[ii] = -step;
+                            } else if from_ord > target_ord && ord >= target_ord && ord < from_ord {
+                                target_shifts[ii] = step;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(drop_x) = self.drag_drop_x {
+            let push = 14.0 * self.scale;
+            for (ii, it) in self.items.iter().enumerate() {
+                if matches!(it.kind, DockItemKind::App(_)) {
+                    let cx = it.x + it.w * 0.5;
+                    target_shifts[ii] = if cx < drop_x { -push } else { push };
+                }
+            }
+        }
+
         let bounce_decay = (-8.5 * dt).exp();
         for (idx, item) in self.items.iter_mut().enumerate() {
+            item.drag_shift = damp(item.drag_shift, target_shifts[idx], 24.0, dt);
             if matches!(item.kind, DockItemKind::Divider) {
                 continue;
             }
             item.bounce *= bounce_decay;
-            if !self.mouse_inside {
+            if !self.mouse_inside || matches!(self.drag_press, Some((_, _, _, true))) {
                 item.hover = damp(item.hover, 0.0, 20.0, dt);
                 continue;
             }
@@ -1584,7 +2017,17 @@ impl DockController {
                 }
             }
         }
+        let drag_target = if self.drag_drop_x.is_some() { 1.0 } else { 0.0 };
+        if (self.drag_anim - drag_target).abs() > 0.015 {
+            return true;
+        }
+        if matches!(self.drag_press, Some((_, _, _, true))) {
+            return true;
+        }
         for (idx, item) in self.items.iter().enumerate() {
+            if item.drag_shift.abs() > 0.35 && self.drag_drop_x.is_none() {
+                return true;
+            }
             if matches!(item.kind, DockItemKind::Divider) {
                 continue;
             }
@@ -1646,6 +2089,22 @@ impl DockController {
         }
     }
 
+    pub fn handle_mouse_down(&mut self, px: i32, py: i32, _cfg: &AppConfig) {
+        self.drag_press = None;
+        let pinned_count = self.entries.iter().filter(|e| e.is_pinned).count();
+        if pinned_count < 2 {
+            return;
+        }
+        if let Some(idx) = self.hit_test(px, py) {
+            if let DockItemKind::App(eidx) = self.items[idx].kind {
+                if self.entries.get(eidx).map_or(false, |e| e.is_pinned) {
+                    self.drag_press = Some((eidx, px as f32, py as f32, false));
+                    self.drag_current_x = px as f32;
+                }
+            }
+        }
+    }
+
     pub fn handle_mouse_move(&mut self, px: i32, py: i32, cfg: &AppConfig) {
         if !self.mouse_inside {
             self.mouse_inside = true;
@@ -1661,6 +2120,44 @@ impl DockController {
         }
         self.mouse_x = px as f32;
         self.mouse_y = py as f32;
+
+        if let Some((from_eidx, sx, sy, mut active)) = self.drag_press {
+            self.drag_current_x = px as f32;
+            if !active && (px as f32 - sx).hypot(py as f32 - sy) > 7.0 * self.scale {
+                active = true;
+                if let Some(ref mut slot) = self.drag_press {
+                    slot.3 = true;
+                }
+                self.hovered_item = None;
+                unsafe { SetCapture(self.surface_hwnd) };
+                self.ensure_anim_timer();
+            }
+            if active {
+                let pinned = self.pinned_items_info();
+                if !pinned.is_empty() {
+                    let mut best_ord = 0usize;
+                    let mut best_dist = f32::MAX;
+                    for &(_, ord, ix, iw) in &pinned {
+                        let d = ((ix + iw * 0.5) - self.drag_current_x).abs();
+                        if d < best_dist {
+                            best_dist = d;
+                            best_ord = ord;
+                        }
+                    }
+                    let _ = from_eidx;
+                    self.drag_target_slot = best_ord;
+                }
+                if !self.anim_running {
+                    self.update_hover_targets(cfg, 0.016);
+                    self.render(cfg);
+                    self.ensure_anim_timer();
+                } else {
+                    self.render(cfg);
+                }
+                return;
+            }
+        }
+
         let hit = self.hit_test(px, py);
         let hit_changed = hit != self.hovered_item;
         self.hovered_item = hit;
@@ -1674,6 +2171,50 @@ impl DockController {
             if self.any_anim_active(cfg) {
                 self.ensure_anim_timer();
             }
+        }
+    }
+
+    pub fn handle_mouse_up(&mut self, px: i32, py: i32, cfg: &AppConfig) {
+        if let Some((from_eidx, _sx, _sy, active)) = self.drag_press.take() {
+            if active {
+                unsafe { ReleaseCapture() };
+                let pinned = self.pinned_items_info();
+                let from_ord = pinned
+                    .iter()
+                    .find(|&&(ii, _, _, _)| {
+                        matches!(self.items.get(ii).map(|x| &x.kind), Some(DockItemKind::App(e)) if *e == from_eidx)
+                    })
+                    .map(|x| x.1);
+                let to_ord = self.drag_target_slot;
+                for it in &mut self.items {
+                    it.drag_shift = 0.0;
+                }
+                if let Some(from) = from_ord {
+                    if !pinned.is_empty() && from != to_ord.min(pinned.len() - 1) {
+                        unsafe {
+                            PostMessageW(
+                                self.notify_hwnd,
+                                WM_APP_DOCK_REORDER,
+                                from,
+                                to_ord.min(pinned.len() - 1) as isize,
+                            );
+                        }
+                        self.render(cfg);
+                        return;
+                    }
+                }
+                self.ensure_anim_timer();
+                self.render(cfg);
+                return;
+            }
+        }
+        self.handle_click(px, py, false, cfg);
+    }
+
+    pub fn handle_capture_changed(&mut self, cfg: &AppConfig) {
+        if self.drag_press.take().is_some() {
+            self.ensure_anim_timer();
+            self.render(cfg);
         }
     }
 
@@ -1734,8 +2275,12 @@ impl DockController {
             if self.hovered_item.is_none() {
                 self.spot_alpha = 0.0;
             }
+            self.drag_anim = if self.drag_drop_x.is_some() { 1.0 } else { 0.0 };
             for (idx, item) in self.items.iter_mut().enumerate() {
                 item.bounce = 0.0;
+                if self.drag_drop_x.is_none() {
+                    item.drag_shift = 0.0;
+                }
                 if !self.mouse_inside {
                     item.hover = 0.0;
                 } else if cfg.style != TaskbarStyle::Mac {
@@ -1785,8 +2330,13 @@ impl DockController {
             DockItemKind::AndroidOverview | DockItemKind::WinTaskView => send_win_combo(VK_TAB),
             DockItemKind::WinSearch => send_win_combo(VK_S),
             DockItemKind::StatusPill => {
-                if shift {
-                    send_win_combo(VK_N);
+                if shift
+                    || (self.bell_rect.Width > 2.0
+                        && (px as f32) >= self.bell_rect.X - 3.0 * self.scale)
+                {
+                    unsafe {
+                        PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_NOTIFICATIONS, 0, 0);
+                    }
                 } else {
                     unsafe {
                         PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_CONTROL_PANEL, 0, 0);
@@ -1890,7 +2440,9 @@ impl DockController {
                 cfg.glass_quality == GlassQuality::High,
             );
             let lg_lbl = to_wide("Liquid Glass Controller...");
+            let nc_lbl = to_wide("Notification Center...");
             AppendMenuW(hmenu, MF_STRING, 303, lg_lbl.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, 304, nc_lbl.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
             let undo_lbl = to_wide("Undo Last Change");
             let rb_lbl = to_wide("Rollback to Original Windows");
@@ -1981,6 +2533,9 @@ impl DockController {
                 303 => {
                     PostMessageW(self.notify_hwnd, WM_APP_OPEN_GLASS_CONTROLLER, 0, 0);
                 }
+                304 => {
+                    PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_NOTIFICATIONS, 0, 0);
+                }
                 _ => {}
             }
         }
@@ -2028,9 +2583,35 @@ unsafe extern "system" fn surface_wnd_proc(
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
             return TRUE as LRESULT;
         }
+        if msg == WM_DROPFILES {
+            let hdrop = wparam as HANDLE;
+            let mut drop_pt = POINT::default();
+            let has_pt = DragQueryPoint(hdrop, &mut drop_pt) != 0;
+            let mut screen_pt = drop_pt;
+            if has_pt {
+                ClientToScreen(hwnd, &mut screen_pt);
+            }
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0).min(16);
+            if count > 0 {
+                let lock = DOCK_PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+                if let Ok(mut queue) = lock.lock() {
+                    for i in 0..count {
+                        let mut buf = [0u16; 1024];
+                        let len = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                        if len > 0 {
+                            let s = String::from_utf16_lossy(&buf[..len as usize]);
+                            queue.push((s, if has_pt { Some((screen_pt.x, screen_pt.y)) } else { None }));
+                        }
+                    }
+                }
+                PostMessageW(notify, WM_APP_DOCK_DROP_PIN, 0, 0);
+            }
+            DragFinish(hdrop);
+            return 0;
+        }
         match msg {
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP
-            | WM_MOUSEWHEEL | WM_TIMER => {
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP
+            | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED => {
                 PostMessageW(notify, DOCK_FWD_BASE + (msg & 0x3FF), wparam, lparam);
                 return 0;
             }
@@ -2038,4 +2619,239 @@ unsafe extern "system" fn surface_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// =====================================================================
+// OLE IDropTarget COM Implementation for Explorer/Desktop Drag-to-Dock
+// =====================================================================
+
+#[repr(C)]
+struct DropTargetVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut DockDropTarget, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut DockDropTarget) -> u32,
+    release: unsafe extern "system" fn(*mut DockDropTarget) -> u32,
+    drag_enter: unsafe extern "system" fn(
+        *mut DockDropTarget,
+        *mut c_void,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut DockDropTarget, u32, POINTL, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut DockDropTarget) -> HRESULT,
+    drop: unsafe extern "system" fn(
+        *mut DockDropTarget,
+        *mut c_void,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct DockDropTarget {
+    vtbl: *const DropTargetVtbl,
+    ref_count: AtomicU32,
+    notify_hwnd: HWND,
+    surface_hwnd: HWND,
+    has_files: bool,
+    preview_label: String,
+}
+
+static DOCK_DROP_VTBL: DropTargetVtbl = DropTargetVtbl {
+    query_interface: dt_query_interface,
+    add_ref: dt_add_ref,
+    release: dt_release,
+    drag_enter: dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+impl DockDropTarget {
+    fn new_raw(notify_hwnd: HWND, surface_hwnd: HWND) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl: &DOCK_DROP_VTBL,
+            ref_count: AtomicU32::new(1),
+            notify_hwnd,
+            surface_hwnd,
+            has_files: false,
+            preview_label: String::new(),
+        }))
+    }
+}
+
+unsafe fn extract_hdrop_paths(data_obj: *mut c_void) -> Option<Vec<String>> {
+    if data_obj.is_null() {
+        return None;
+    }
+    type GetDataFn =
+        unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT;
+    let vtbl = *(data_obj as *const *const usize);
+    let get_data: GetDataFn = std::mem::transmute(*vtbl.add(3));
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    };
+    let mut stgm: STGMEDIUM = std::mem::zeroed();
+    if get_data(data_obj, &fmt, &mut stgm) != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if stgm.tymed == TYMED_HGLOBAL && !stgm.hGlobal.is_null() {
+        let count = DragQueryFileW(stgm.hGlobal, 0xFFFF_FFFF, std::ptr::null_mut(), 0).min(16);
+        for i in 0..count {
+            let mut buf = [0u16; 1024];
+            let len = DragQueryFileW(stgm.hGlobal, i, buf.as_mut_ptr(), buf.len() as u32);
+            if len > 0 {
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    ReleaseStgMedium(&mut stgm);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+unsafe extern "system" fn dt_query_interface(
+    this: *mut DockDropTarget,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || riid.is_null() {
+        return -2147467261i32; // E_POINTER
+    }
+    if *riid == IID_IUnknown || *riid == IID_IDropTarget {
+        *ppv = this as *mut c_void;
+        dt_add_ref(this);
+        0 // S_OK
+    } else {
+        *ppv = std::ptr::null_mut();
+        -2147467262i32 // E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn dt_add_ref(this: *mut DockDropTarget) -> u32 {
+    (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn dt_release(this: *mut DockDropTarget) -> u32 {
+    let prev = (*this).ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "system" fn dt_drag_enter(
+    this: *mut DockDropTarget,
+    p_data_obj: *mut c_void,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    let me = &mut *this;
+    if let Some(paths) = extract_hdrop_paths(p_data_obj) {
+        let stem = std::path::Path::new(&paths[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("Pin: {}", s))
+            .unwrap_or_else(|| "Pin to Dock".to_string());
+        me.has_files = true;
+        me.preview_label = stem.clone();
+        if let Ok(mut g) = DOCK_OLE_DRAG_PREVIEW.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some((pt.x, pt.y, stem));
+        }
+        PostMessageW(me.notify_hwnd, WM_APP_DOCK_OLE_DRAG_OVER, 1, 0);
+        if !pdw_effect.is_null() {
+            *pdw_effect = DROPEFFECT_LINK;
+        }
+    } else {
+        me.has_files = false;
+        me.preview_label.clear();
+        if !pdw_effect.is_null() {
+            *pdw_effect = DROPEFFECT_NONE;
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn dt_drag_over(
+    this: *mut DockDropTarget,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    let me = &mut *this;
+    if me.has_files {
+        if let Ok(mut g) = DOCK_OLE_DRAG_PREVIEW.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some((pt.x, pt.y, me.preview_label.clone()));
+        }
+        PostMessageW(me.notify_hwnd, WM_APP_DOCK_OLE_DRAG_OVER, 1, 0);
+        if !pdw_effect.is_null() {
+            *pdw_effect = DROPEFFECT_LINK;
+        }
+    } else if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    0
+}
+
+unsafe extern "system" fn dt_drag_leave(this: *mut DockDropTarget) -> HRESULT {
+    let me = &mut *this;
+    me.has_files = false;
+    me.preview_label.clear();
+    if let Ok(mut g) = DOCK_OLE_DRAG_PREVIEW.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+    PostMessageW(me.notify_hwnd, WM_APP_DOCK_OLE_DRAG_OVER, 0, 0);
+    0
+}
+
+unsafe extern "system" fn dt_drop(
+    this: *mut DockDropTarget,
+    p_data_obj: *mut c_void,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    let me = &mut *this;
+    me.has_files = false;
+    me.preview_label.clear();
+    if let Ok(mut g) = DOCK_OLE_DRAG_PREVIEW.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+    PostMessageW(me.notify_hwnd, WM_APP_DOCK_OLE_DRAG_OVER, 0, 0);
+
+    if let Some(paths) = extract_hdrop_paths(p_data_obj) {
+        if let Ok(mut q) = DOCK_PENDING_DROPS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+        {
+            for p in paths {
+                q.push((p, Some((pt.x, pt.y))));
+            }
+        }
+        PostMessageW(me.notify_hwnd, WM_APP_DOCK_DROP_PIN, 0, 0);
+        if !pdw_effect.is_null() {
+            *pdw_effect = DROPEFFECT_LINK;
+        }
+    } else if !pdw_effect.is_null() {
+        *pdw_effect = DROPEFFECT_NONE;
+    }
+    0
 }

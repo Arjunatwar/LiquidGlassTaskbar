@@ -92,12 +92,18 @@ pub struct ControlPanel {
     hovered: Option<usize>,
     dragging_slider: Option<u8>,
     open_anim: f32,
+    page_anim: f32,
+    page_dir: f32,
+    busy_phase: f32,
+    wifi_knob: f32,
+    bt_knob: f32,
     anim_running: bool,
     hi_res_held: bool,
     last_anim_secs: f64,
     status: SystemStatus,
     wifi_info: WifiStatusInfo,
     bt_info: BluetoothStatusInfo,
+    wifi_busy: bool,
     bt_busy: bool,
     cfg_cache: AppConfig,
 }
@@ -139,12 +145,18 @@ impl ControlPanel {
             hovered: None,
             dragging_slider: None,
             open_anim: 1.0,
+            page_anim: 1.0,
+            page_dir: 1.0,
+            busy_phase: 0.0,
+            wifi_knob: 1.0,
+            bt_knob: 0.0,
             anim_running: false,
             hi_res_held: false,
             last_anim_secs: 0.0,
             status: SystemStatus::query_fast(),
             wifi_info: WifiStatusInfo::default(),
             bt_info: BluetoothStatusInfo::default(),
+            wifi_busy: false,
             bt_busy: false,
             cfg_cache: AppConfig::default(),
         });
@@ -242,40 +254,65 @@ impl ControlPanel {
     }
 
     pub fn wifi_is_on(&self) -> bool {
-        self.wifi_info.radio_on
+        if self.page == ControlPage::Wifi {
+            self.wifi_info.radio_on
+        } else {
+            self.status.wifi_on
+        }
     }
 
     pub fn bt_is_on(&self) -> bool {
-        self.bt_info.radio_on
+        if self.page == ControlPage::Bluetooth {
+            self.bt_info.radio_on
+        } else {
+            self.status.bt_on
+        }
+    }
+
+    pub fn set_wifi_busy(&mut self, busy: bool, cfg: &AppConfig) {
+        self.wifi_busy = busy;
+        if busy {
+            self.start_anim();
+        }
+        if self.visible {
+            self.redraw(cfg);
+        }
     }
 
     pub fn set_bt_busy(&mut self, busy: bool, cfg: &AppConfig) {
         self.bt_busy = busy;
-        if self.visible && self.page == ControlPage::Bluetooth {
+        if busy {
+            self.start_anim();
+        }
+        if self.visible {
             self.redraw(cfg);
         }
     }
 
     pub fn set_page(&mut self, page: ControlPage, cfg: &AppConfig) {
+        self.page_dir = if page == ControlPage::Main { -1.0 } else { 1.0 };
         self.page = page;
         self.hovered = None;
         self.dragging_slider = None;
-        self.bt_busy = false;
         self.refresh_subpage_data();
+        self.wifi_knob = if self.wifi_is_on() { 1.0 } else { 0.0 };
+        self.bt_knob = if self.bt_is_on() { 1.0 } else { 0.0 };
         if self.visible {
             self.recompute_bounds(cfg);
-            self.open_anim = 0.25;
+            self.page_anim = 0.0;
             self.redraw(cfg);
             self.start_anim();
         }
     }
 
     pub fn reload_hardware_and_redraw(&mut self, cfg: &AppConfig) {
+        self.wifi_busy = false;
         self.bt_busy = false;
         self.status = SystemStatus::query_fast();
         self.refresh_subpage_data();
         if self.visible {
             self.recompute_bounds(cfg);
+            self.start_anim();
             self.redraw(cfg);
         }
     }
@@ -298,6 +335,7 @@ impl ControlPanel {
         }
         self.visible = false;
         self.dragging_slider = None;
+        self.wifi_busy = false;
         self.bt_busy = false;
         if self.anim_running {
             unsafe { KillTimer(self.surface_hwnd, TIMER_CP_ANIM) };
@@ -402,7 +440,12 @@ impl ControlPanel {
         crate::apps::refresh_hw_summary_async(self.notify_hwnd);
         self.hovered = None;
         self.dragging_slider = None;
+        self.wifi_busy = false;
         self.bt_busy = false;
+        self.page_anim = 1.0;
+        self.refresh_subpage_data();
+        self.wifi_knob = if self.wifi_is_on() { 1.0 } else { 0.0 };
+        self.bt_knob = if self.bt_is_on() { 1.0 } else { 0.0 };
         self.scale = window_dpi_scale(self.surface_hwnd);
         self.mon_rect = mon_rect;
         self.anchor_x = anchor_x;
@@ -506,9 +549,33 @@ impl ControlPanel {
         };
         self.last_anim_secs = now_s;
         self.open_anim = (self.open_anim + dt / 0.16).min(1.0);
-        self.present_animated();
-        if self.open_anim >= 1.0 {
+        self.page_anim = (self.page_anim + dt / 0.18).min(1.0);
+        let wt = if self.wifi_is_on() { 1.0 } else { 0.0 };
+        let bt = if self.bt_is_on() { 1.0 } else { 0.0 };
+        let kfac = 1.0 - (-20.0 * dt).exp();
+        self.wifi_knob += (wt - self.wifi_knob) * kfac;
+        self.bt_knob += (bt - self.bt_knob) * kfac;
+        let busy_any = self.wifi_busy || self.bt_busy;
+        if busy_any {
+            self.busy_phase = (self.busy_phase + dt * 6.5) % std::f32::consts::TAU;
+        }
+
+        let need_redraw = self.page_anim < 1.0
+            || busy_any
+            || (self.wifi_knob - wt).abs() > 0.015
+            || (self.bt_knob - bt).abs() > 0.015;
+        if need_redraw {
+            self.redraw(cfg);
+        } else {
+            self.present_animated();
+        }
+
+        let still_active = self.open_anim < 1.0 || need_redraw;
+        if !still_active {
             self.open_anim = 1.0;
+            self.page_anim = 1.0;
+            self.wifi_knob = wt;
+            self.bt_knob = bt;
             self.present_animated();
             if self.anim_running {
                 unsafe { KillTimer(self.surface_hwnd, TIMER_CP_ANIM) };
@@ -519,7 +586,6 @@ impl ControlPanel {
                 self.hi_res_held = false;
             }
         }
-        let _ = cfg;
     }
 
     fn present_animated(&self) {
@@ -566,8 +632,14 @@ impl ControlPanel {
         let status = self.status.clone();
         let wifi_info = self.wifi_info.clone();
         let bt_info = self.bt_info.clone();
+        let wifi_busy = self.wifi_busy;
         let bt_busy = self.bt_busy;
+        let busy_phase = self.busy_phase;
+        let wifi_knob = self.wifi_knob;
+        let bt_knob = self.bt_knob;
         let pad = self.pad;
+        let pease = 1.0 - (1.0 - self.page_anim.clamp(0.0, 1.0)).powi(3);
+        let slide_dx = (1.0 - pease) * self.page_dir * 26.0 * s;
         let style = cfg.style;
         let page = self.page;
 
@@ -581,44 +653,61 @@ impl ControlPanel {
             s,
             None,
             |gfx| unsafe {
+                let clip_path = crate::glass::create_round_rect_path(pad, pad, pill_w, pill_h, radius);
+                if let Some(ref cp) = clip_path {
+                    (gdip().set_clip_path)(gfx, cp.0, COMBINE_MODE_REPLACE);
+                }
                 match page {
                     ControlPage::Main => match style {
                         TaskbarStyle::Mac => draw_mac_control_center(
                             gfx,
+                            pad + slide_dx,
                             pad,
                             pill_w,
                             pill_h,
                             s,
                             cfg,
                             &status,
+                            wifi_busy,
+                            bt_busy,
+                            busy_phase,
                             hovered,
                             &mut zones,
                         ),
                         _ => draw_android_control_shade(
                             gfx,
+                            pad + slide_dx,
                             pad,
                             pill_w,
                             pill_h,
                             s,
                             cfg,
                             &status,
+                            wifi_busy,
+                            bt_busy,
+                            busy_phase,
                             hovered,
                             &mut zones,
                         ),
                     },
                     ControlPage::Wifi => draw_wifi_subpanel(
                         gfx,
+                        pad + slide_dx,
                         pad,
                         pill_w,
                         pill_h,
                         s,
                         cfg,
                         &wifi_info,
+                        wifi_busy,
+                        wifi_knob,
+                        busy_phase,
                         hovered,
                         &mut zones,
                     ),
                     ControlPage::Bluetooth => draw_bluetooth_subpanel(
                         gfx,
+                        pad + slide_dx,
                         pad,
                         pill_w,
                         pill_h,
@@ -626,11 +715,14 @@ impl ControlPanel {
                         cfg,
                         &bt_info,
                         bt_busy,
+                        bt_knob,
+                        busy_phase,
                         hovered,
                         &mut zones,
                     ),
                     ControlPage::LiquidGlass => draw_liquid_glass_controller(
                         gfx,
+                        pad + slide_dx,
                         pad,
                         pill_w,
                         pill_h,
@@ -639,6 +731,9 @@ impl ControlPanel {
                         hovered,
                         &mut zones,
                     ),
+                }
+                if clip_path.is_some() {
+                    (gdip().reset_clip)(gfx);
                 }
             },
         );
@@ -654,6 +749,9 @@ impl ControlPanel {
         self.page = page;
         self.status = SystemStatus::query();
         self.refresh_subpage_data();
+        self.page_anim = 1.0;
+        self.wifi_knob = if self.wifi_is_on() { 1.0 } else { 0.0 };
+        self.bt_knob = if self.bt_is_on() { 1.0 } else { 0.0 };
         self.scale = 1.25;
         let s = self.scale;
         self.pad = (16.0 * s).round();
@@ -786,17 +884,21 @@ fn bt_subtitle_text(status: &SystemStatus) -> String {
 
 unsafe fn draw_mac_control_center(
     gfx: *mut GpGraphics,
+    px: f32,
     pad: f32,
     pw: f32,
     _ph: f32,
     s: f32,
     cfg: &AppConfig,
     status: &SystemStatus,
+    wifi_busy: bool,
+    bt_busy: bool,
+    busy_phase: f32,
     hovered: Option<usize>,
     zones: &mut Vec<CpZone>,
 ) {
     let palette = cfg.material.glass_colors();
-    let x0 = pad + 16.0 * s;
+    let x0 = px + 16.0 * s;
     let y0 = pad + 16.0 * s;
     let gap = 10.0 * s;
     let inner_w = pw - 32.0 * s;
@@ -873,12 +975,12 @@ unsafe fn draw_mac_control_center(
             true,
         ),
         (
-            "Focus",
-            "Notifications",
+            "Alerts",
+            "Notification Panel",
             false,
             ControlAction::NotificationCenter,
             2,
-            false,
+            true,
         ),
     ];
     for (i, (title, sub, active, action, icon_k, show_chev)) in conn_items.iter().enumerate() {
@@ -895,7 +997,31 @@ unsafe fn draw_mac_control_center(
             action: *action,
             slider_kind: None,
         });
-        if hovered == Some(zidx) {
+        let orb_sz = 30.0 * s;
+        let ox = zrect.X + 4.0 * s;
+        let oy = zrect.Y + 4.0 * s;
+        let orb_idx = if *icon_k == 0 || *icon_k == 1 {
+            let oid = zones.len();
+            zones.push(CpZone {
+                rect: RectF {
+                    X: ox - 2.0 * s,
+                    Y: oy - 2.0 * s,
+                    Width: orb_sz + 4.0 * s,
+                    Height: orb_sz + 4.0 * s,
+                },
+                action: if *icon_k == 0 {
+                    ControlAction::ToggleWifiRadio
+                } else {
+                    ControlAction::ToggleBtPower
+                },
+                slider_kind: None,
+            });
+            Some(oid)
+        } else {
+            None
+        };
+        let is_orb_hov = orb_idx.is_some() && hovered == orb_idx;
+        if hovered == Some(zidx) || is_orb_hov {
             fill_round_rect(
                 gfx,
                 zrect.X,
@@ -906,9 +1032,31 @@ unsafe fn draw_mac_control_center(
                 argb(44, 255, 255, 255),
             );
         }
-        let orb_sz = 30.0 * s;
-        let ox = zrect.X + 4.0 * s;
-        let oy = zrect.Y + 4.0 * s;
+        let busy_this = (*icon_k == 0 && wifi_busy) || (*icon_k == 1 && bt_busy);
+        if busy_this {
+            let pa = (80.0 + busy_phase.sin().abs() * 140.0).round() as u8;
+            draw_round_rect(
+                gfx,
+                ox - 2.0 * s,
+                oy - 2.0 * s,
+                orb_sz + 4.0 * s,
+                orb_sz + 4.0 * s,
+                (orb_sz + 4.0 * s) * 0.5,
+                argb(pa, 120, 215, 255),
+                1.8 * s,
+            );
+        } else if is_orb_hov {
+            draw_round_rect(
+                gfx,
+                ox - 1.5 * s,
+                oy - 1.5 * s,
+                orb_sz + 3.0 * s,
+                orb_sz + 3.0 * s,
+                (orb_sz + 3.0 * s) * 0.5,
+                argb(180, 255, 255, 255),
+                1.2 * s,
+            );
+        }
         fill_round_rect(
             gfx,
             ox,
@@ -927,7 +1075,7 @@ unsafe fn draw_mac_control_center(
         match icon_k {
             0 => draw_glyph_wifi(gfx, cx, cy, s * 0.88, argb(255, 255, 255, 255)),
             1 => draw_glyph_bluetooth(gfx, cx, cy, s * 0.9, argb(255, 255, 255, 255)),
-            _ => draw_glyph_sparkles(gfx, cx, cy, s * 0.9, argb(255, 255, 255, 255)),
+            _ => crate::glass::draw_glyph_bell(gfx, cx, cy, s * 0.92, argb(255, 255, 255, 255)),
         }
         let text_w = zrect.Width - orb_sz - if *show_chev { 24.0 * s } else { 14.0 * s };
         let tf = GpFontGuard::new(
@@ -1496,17 +1644,21 @@ unsafe fn draw_mac_slider_card(
 
 unsafe fn draw_android_control_shade(
     gfx: *mut GpGraphics,
+    px: f32,
     pad: f32,
     pw: f32,
     _ph: f32,
     s: f32,
     cfg: &AppConfig,
     status: &SystemStatus,
+    wifi_busy: bool,
+    bt_busy: bool,
+    busy_phase: f32,
     hovered: Option<usize>,
     zones: &mut Vec<CpZone>,
 ) {
     let palette = cfg.material.glass_colors();
-    let x0 = pad + 18.0 * s;
+    let x0 = px + 18.0 * s;
     let y0 = pad + 18.0 * s;
     let gap = 10.0 * s;
     let inner_w = pw - 36.0 * s;
@@ -1592,11 +1744,11 @@ unsafe fn draw_android_control_shade(
         );
         draw_round_rect(gfx, bx, by, csz, csz, csz * 0.5, argb(95, 255, 255, 255), 1.0 * s);
         match kind {
-            0 => draw_glyph_sparkles(
+            0 => crate::glass::draw_glyph_bell(
                 gfx,
                 bx + csz * 0.5,
                 by + csz * 0.5,
-                s * 0.85,
+                s * 0.92,
                 argb(255, 255, 255, 255),
             ),
             1 => draw_win_taskview_icon(gfx, bx + 5.0 * s, by + 5.0 * s, csz - 10.0 * s),
@@ -1734,8 +1886,29 @@ unsafe fn draw_android_control_shade(
             action: *act,
             slider_kind: None,
         });
+        let orb_zidx = if *icon_k == 0 || *icon_k == 1 {
+            let oid = zones.len();
+            zones.push(CpZone {
+                rect: RectF {
+                    X: tx + 6.0 * s,
+                    Y: ty + 8.0 * s,
+                    Width: 32.0 * s,
+                    Height: tile_h - 16.0 * s,
+                },
+                action: if *icon_k == 0 {
+                    ControlAction::ToggleWifiRadio
+                } else {
+                    ControlAction::ToggleBtPower
+                },
+                slider_kind: None,
+            });
+            Some(oid)
+        } else {
+            None
+        };
 
-        let hov = hovered == Some(zidx);
+        let hov = hovered == Some(zidx) || (orb_zidx.is_some() && hovered == orb_zidx);
+        let busy_this = (*icon_k == 0 && wifi_busy) || (*icon_k == 1 && bt_busy);
         let bg = if *active {
             if hov {
                 argb(225, 120, 212, 255)
@@ -1748,6 +1921,14 @@ unsafe fn draw_android_control_shade(
             argb(30, 255, 255, 255)
         };
         fill_round_rect(gfx, tx, ty, tile_w, tile_h, 24.0 * s, bg);
+        let border_col = if busy_this {
+            let pa = (120.0 + busy_phase.sin().abs() * 130.0).round() as u8;
+            argb(pa, 130, 224, 255)
+        } else if *active {
+            argb(220, 210, 244, 255)
+        } else {
+            argb(72, 255, 255, 255)
+        };
         draw_round_rect(
             gfx,
             tx,
@@ -1755,12 +1936,8 @@ unsafe fn draw_android_control_shade(
             tile_w,
             tile_h,
             24.0 * s,
-            if *active {
-                argb(220, 210, 244, 255)
-            } else {
-                argb(72, 255, 255, 255)
-            },
-            1.0 * s,
+            border_col,
+            if busy_this { 1.8 * s } else { 1.0 * s },
         );
 
         let fg_col = if *active {
@@ -2067,6 +2244,7 @@ unsafe fn draw_subpanel_header(
     toggle_present: bool,
     toggle_label: &str,
     toggle_action: ControlAction,
+    knob_anim: Option<f32>,
     hovered: Option<usize>,
     zones: &mut Vec<CpZone>,
 ) -> f32 {
@@ -2114,39 +2292,88 @@ unsafe fn draw_subpanel_header(
     );
 
     if toggle_present {
-        let tw = 74.0 * s;
-        let tr = RectF {
-            X: x0 + inner_w - tw,
-            Y: y0 + 2.0 * s,
-            Width: tw,
-            Height: 26.0 * s,
-        };
-        let tidx = zones.len();
-        zones.push(CpZone {
-            rect: tr,
-            action: toggle_action,
-            slider_kind: None,
-        });
-        draw_subcard(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, hovered == Some(tidx), toggle_on);
-        let tf = GpFontGuard::new(
-            "Segoe UI Variable Text",
-            10.8 * s,
-            true,
-            STRING_ALIGNMENT_CENTER,
-            STRING_ALIGNMENT_CENTER,
-            false,
-        );
-        draw_text(
-            gfx,
-            toggle_label,
-            &tf,
-            tr,
-            if toggle_on {
-                argb(255, 10, 16, 30)
+        if let Some(knob) = knob_anim {
+            let tw = 74.0 * s;
+            let tr = RectF {
+                X: x0 + inner_w - tw,
+                Y: y0 + 2.0 * s,
+                Width: tw,
+                Height: 26.0 * s,
+            };
+            let tidx = zones.len();
+            zones.push(CpZone {
+                rect: tr,
+                action: toggle_action,
+                slider_kind: None,
+            });
+            let hov = hovered == Some(tidx);
+            let k = knob.clamp(0.0, 1.0);
+            let track_col = if toggle_on {
+                if hov { argb(235, 96, 198, 255) } else { argb(220, 72, 178, 250) }
+            } else if hov {
+                argb(66, 255, 255, 255)
             } else {
-                argb(245, 255, 255, 255)
-            },
-        );
+                argb(38, 255, 255, 255)
+            };
+            fill_round_rect(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, track_col);
+            draw_round_rect(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, argb(110, 255, 255, 255), 1.0 * s);
+            let kx = tr.X + 4.0 * s + k * (tw - 24.0 * s);
+            fill_round_rect(gfx, kx, tr.Y + 4.0 * s, 18.0 * s, 18.0 * s, 9.0 * s, argb(255, 255, 255, 255));
+            let tf = GpFontGuard::new(
+                "Segoe UI Variable Text",
+                10.0 * s,
+                true,
+                if k > 0.5 { STRING_ALIGNMENT_NEAR } else { STRING_ALIGNMENT_FAR },
+                STRING_ALIGNMENT_CENTER,
+                false,
+            );
+            draw_text(
+                gfx,
+                toggle_label,
+                &tf,
+                RectF {
+                    X: tr.X + 10.0 * s,
+                    Y: tr.Y,
+                    Width: tr.Width - 20.0 * s,
+                    Height: tr.Height,
+                },
+                if toggle_on { argb(255, 10, 18, 32) } else { argb(245, 255, 255, 255) },
+            );
+        } else {
+            let tw = 74.0 * s;
+            let tr = RectF {
+                X: x0 + inner_w - tw,
+                Y: y0 + 2.0 * s,
+                Width: tw,
+                Height: 26.0 * s,
+            };
+            let tidx = zones.len();
+            zones.push(CpZone {
+                rect: tr,
+                action: toggle_action,
+                slider_kind: None,
+            });
+            draw_subcard(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, hovered == Some(tidx), toggle_on);
+            let tf = GpFontGuard::new(
+                "Segoe UI Variable Text",
+                10.8 * s,
+                true,
+                STRING_ALIGNMENT_CENTER,
+                STRING_ALIGNMENT_CENTER,
+                false,
+            );
+            draw_text(
+                gfx,
+                toggle_label,
+                &tf,
+                tr,
+                if toggle_on {
+                    argb(255, 10, 16, 30)
+                } else {
+                    argb(245, 255, 255, 255)
+                },
+            );
+        }
     }
     y0 + 38.0 * s
 }
@@ -2192,21 +2419,31 @@ unsafe fn draw_footer_actions(
 
 unsafe fn draw_wifi_subpanel(
     gfx: *mut GpGraphics,
+    px: f32,
     pad: f32,
     pw: f32,
     ph: f32,
     s: f32,
     cfg: &AppConfig,
     wifi: &WifiStatusInfo,
+    wifi_busy: bool,
+    wifi_knob: f32,
+    busy_phase: f32,
     hovered: Option<usize>,
     zones: &mut Vec<CpZone>,
 ) {
     let palette = cfg.material.glass_colors();
-    let x0 = pad + 16.0 * s;
+    let x0 = px + 16.0 * s;
     let y0 = pad + 16.0 * s;
     let inner_w = pw - 32.0 * s;
 
-    let toggle_lbl = if wifi.radio_on { "On" } else { "Off" };
+    let toggle_lbl = if wifi_busy {
+        "..."
+    } else if wifi.radio_on {
+        "On"
+    } else {
+        "Off"
+    };
     let mut cur_y = draw_subpanel_header(
         gfx,
         x0,
@@ -2218,6 +2455,7 @@ unsafe fn draw_wifi_subpanel(
         wifi.present,
         toggle_lbl,
         ControlAction::ToggleWifiRadio,
+        Some(wifi_knob),
         hovered,
         zones,
     );
@@ -2225,6 +2463,19 @@ unsafe fn draw_wifi_subpanel(
     // Adapter status card
     let card_h = 60.0 * s;
     draw_subcard(gfx, x0, cur_y, inner_w, card_h, 16.0 * s, false, false);
+    if wifi_busy {
+        let pa = (80.0 + busy_phase.sin().abs() * 150.0).round() as u8;
+        draw_round_rect(
+            gfx,
+            x0 + 8.0 * s,
+            cur_y + 11.0 * s,
+            38.0 * s,
+            38.0 * s,
+            19.0 * s,
+            argb(pa, 120, 215, 255),
+            1.8 * s,
+        );
+    }
     fill_round_rect(
         gfx,
         x0 + 10.0 * s,
@@ -2487,6 +2738,7 @@ unsafe fn draw_wifi_subpanel(
 
 unsafe fn draw_bluetooth_subpanel(
     gfx: *mut GpGraphics,
+    px: f32,
     pad: f32,
     pw: f32,
     ph: f32,
@@ -2494,11 +2746,13 @@ unsafe fn draw_bluetooth_subpanel(
     cfg: &AppConfig,
     bt: &BluetoothStatusInfo,
     bt_busy: bool,
+    bt_knob: f32,
+    busy_phase: f32,
     hovered: Option<usize>,
     zones: &mut Vec<CpZone>,
 ) {
     let palette = cfg.material.glass_colors();
-    let x0 = pad + 16.0 * s;
+    let x0 = px + 16.0 * s;
     let y0 = pad + 16.0 * s;
     let inner_w = pw - 32.0 * s;
 
@@ -2517,9 +2771,10 @@ unsafe fn draw_bluetooth_subpanel(
         s,
         "Bluetooth",
         bt.radio_on,
-        bt.present,
+        bt.present || !bt.devices.is_empty(),
         pwr_lbl,
         ControlAction::ToggleBtPower,
+        Some(bt_knob),
         hovered,
         zones,
     );
@@ -2527,6 +2782,19 @@ unsafe fn draw_bluetooth_subpanel(
     // Radio Card + Discoverable Quick Toggle
     let card_h = 60.0 * s;
     draw_subcard(gfx, x0, cur_y, inner_w, card_h, 16.0 * s, false, false);
+    if bt_busy {
+        let pa = (80.0 + busy_phase.sin().abs() * 150.0).round() as u8;
+        draw_round_rect(
+            gfx,
+            x0 + 8.0 * s,
+            cur_y + 11.0 * s,
+            38.0 * s,
+            38.0 * s,
+            19.0 * s,
+            argb(pa, 120, 215, 255),
+            1.8 * s,
+        );
+    }
     fill_round_rect(
         gfx,
         x0 + 10.0 * s,
@@ -2806,6 +3074,7 @@ unsafe fn draw_bluetooth_subpanel(
 
 unsafe fn draw_liquid_glass_controller(
     gfx: *mut GpGraphics,
+    px: f32,
     pad: f32,
     pw: f32,
     ph: f32,
@@ -2817,7 +3086,7 @@ unsafe fn draw_liquid_glass_controller(
     let palette = cfg
         .material
         .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
-    let x0 = pad + 16.0 * s;
+    let x0 = px + 16.0 * s;
     let y0 = pad + 16.0 * s;
     let inner_w = pw - 32.0 * s;
     let gap = 9.0 * s;
@@ -2833,6 +3102,7 @@ unsafe fn draw_liquid_glass_controller(
         true,
         if cfg.glass_quality.is_high() { "HQ On" } else { "Std" },
         ControlAction::ToggleGlassQuality,
+        None,
         hovered,
         zones,
     );

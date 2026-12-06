@@ -215,7 +215,7 @@ impl NotificationPanel {
                 0,
                 100,
                 100,
-                bd,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
                 ptr,
@@ -407,15 +407,7 @@ impl NotificationPanel {
         self.redraw(cfg);
 
         unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + self.pad as i32 + 3,
-                (pill_w.round() as i32 - 6).max(10),
-                (pill_h.round() as i32 - 6).max(10),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ShowWindow(self.backdrop_hwnd, SW_HIDE);
             SetWindowPos(
                 self.surface_hwnd,
                 HWND_TOPMOST,
@@ -443,11 +435,11 @@ impl NotificationPanel {
     }
 
     fn sync_backdrop(&self, cfg: &AppConfig, pill_w: i32, pill_h: i32) {
-        let bw = (pill_w - 6).max(10);
-        let bh = (pill_h - 6).max(10);
+        let bw = (pill_w - 8).max(10);
+        let bh = (pill_h - 8).max(10);
         let r = match cfg.style {
-            TaskbarStyle::Mac => (21.5 * self.scale).round().max(4.0) as i32,
-            _ => (25.5 * self.scale).round().max(4.0) as i32,
+            TaskbarStyle::Mac => (20.5 * self.scale).round().max(4.0) as i32,
+            _ => (24.5 * self.scale).round().max(4.0) as i32,
         };
         let palette = cfg
             .material
@@ -551,19 +543,23 @@ impl NotificationPanel {
         let ease = 1.0 - (1.0 - t).powi(3);
         let dy = ((1.0 - ease) * 18.0 * self.scale).round() as i32;
         let alpha = (ease * 255.0).round().clamp(12.0, 255.0) as u8;
-        unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + dy + self.pad as i32 + 3,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE,
-            );
-        }
+        let pw = (self.win_w as f32 - self.pad * 2.0).round() as i32;
+        let ph = (self.win_h as f32 - self.pad * 2.0).round() as i32;
+        let bw = (pw - 8).max(10);
+        let bh = (ph - 8).max(10);
+        let bx = self.win_x + self.pad as i32 + 4;
+        let by = self.win_y + dy + self.pad as i32 + 4;
         self.surface
             .present_to_layered_window_alpha(self.surface_hwnd, self.win_x, self.win_y + dy, alpha);
+        place_glass_backdrop_behind(
+            self.backdrop_hwnd,
+            self.surface_hwnd,
+            bx,
+            by,
+            bw,
+            bh,
+            t >= 0.999 && dy == 0,
+        );
     }
 
     pub fn redraw(&mut self, cfg: &AppConfig) {

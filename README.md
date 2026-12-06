@@ -12,6 +12,8 @@ A lightweight, pure-native Windows 11 taskbar customizer written in Rust (`Win32
   - **Stock Windows**: Instantly restores the stock Windows taskbar.
 - **Fixed-Height Window Non-Overlap (`Reserve Screen Space`) & Smart Auto-Hide**:
   - Reserves a **fixed** desktop taskbar work-area height above the floating dock (never resizing maximized windows repeatedly on focus/hover switches), or enable **Smart Auto-Hide Dock** to slide the dock offscreen until your cursor touches the bottom edge.
+- **Live Window Hover Preview Replicas & Multi-Window Chooser**:
+  - Hovering any open app on the Dock displays frosted **Liquid Glass live miniature window replicas** (`DwmRegisterThumbnail` 60fps hardware compositor + `PrintWindow` fallback) directly above the Dock icon — so when multiple File Explorer or browser windows are open, you can visually pick any window, close individual windows with `×`, or click a replica card to restore & **maximize** it immediately.
 - **Custom Liquid Glass Notification Panel**:
   - Open from the Dock's **Status Pill Bell** icon (with unread badge dot & Focus/DND amber indicator), Shift-clicking the Status Pill, Control Center's **Alerts** tile, or the Tray/Dock context menus (*Notification Center...*).
   - Displays live Windows notifications via WinRT `UserNotificationListener` plus local Dock/connectivity alerts with staggered card entrance animations, smooth Focus (Do Not Disturb) animated pill toggle, swipe-out Dismiss animations, Sync, Clear All, and direct handoff to Windows Action Center.
@@ -45,7 +47,8 @@ cargo build --offline --release
 
 ## Controls
 
-- **Left-click app icon / Drag pinned icon**: Launch, focus, cycle multi-window apps, minimize/restore windows, or drag pinned icons horizontally to reorder the Dock.
+- **Hover open Dock app icon**: Shows live miniature **Window Preview Replicas** (side-by-side cards when multiple windows such as File Explorers are open); click any card to restore & maximize it, or click `×` to close it.
+- **Left-click app icon / Drag pinned icon**: Launch, focus, open the multi-window preview chooser, minimize single windows, or drag pinned icons horizontally to reorder the Dock.
 - **Drag files, shortcuts, folders, or Drawer apps onto Dock**: Highlights an animated insertion gap (`+ Pin`) and pins the item right at the drop slot.
 - **Click Status Pill / Bell icon**: Click the Status Pill clock/icons for Control Center, or click the Bell icon (or Shift+Click) to open the custom **Liquid Glass Notification Center**.
 - **Middle-click / Shift+Click app icon**: Open a new instance.

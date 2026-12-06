@@ -537,6 +537,25 @@ pub const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 pub const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 pub const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
+pub type HTHUMBNAIL = isize;
+pub const RGN_OR: i32 = 2;
+pub const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
+pub const DWM_TNP_RECTSOURCE: u32 = 0x0000_0002;
+pub const DWM_TNP_OPACITY: u32 = 0x0000_0004;
+pub const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
+pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x0000_0010;
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct DWM_THUMBNAIL_PROPERTIES {
+    pub dwFlags: u32,
+    pub rcDestination: RECT,
+    pub rcSource: RECT,
+    pub opacity: u8,
+    pub fVisible: BOOL,
+    pub fSourceClientAreaOnly: BOOL,
+}
+
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 pub const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 pub const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
@@ -893,7 +912,9 @@ extern "system" {
     ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+    pub fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
     pub fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
+    pub fn CombineRgn(hrgnDst: HRGN, hrgnSrc1: HRGN, hrgnSrc2: HRGN, iMode: i32) -> i32;
     pub fn GetObjectW(h: HGDIOBJ, c: i32, pv: *mut c_void) -> i32;
     pub fn GetDIBits(
         hdc: HDC,
@@ -1081,6 +1102,11 @@ pub struct DwmApi {
     set_window_attr: Option<unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT>,
     get_window_attr: Option<unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> HRESULT>,
     extend_frame: Option<unsafe extern "system" fn(HWND, *const MARGINS) -> HRESULT>,
+    dwm_reg_thumb: Option<unsafe extern "system" fn(HWND, HWND, *mut HTHUMBNAIL) -> HRESULT>,
+    dwm_unreg_thumb: Option<unsafe extern "system" fn(HTHUMBNAIL) -> HRESULT>,
+    dwm_query_thumb_size: Option<unsafe extern "system" fn(HTHUMBNAIL, *mut SIZE) -> HRESULT>,
+    dwm_update_thumb:
+        Option<unsafe extern "system" fn(HTHUMBNAIL, *const DWM_THUMBNAIL_PROPERTIES) -> HRESULT>,
     set_wca: Option<unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL>,
     set_dpi_ctx: Option<unsafe extern "system" fn(isize) -> isize>,
     get_dpi_win: Option<unsafe extern "system" fn(HWND) -> u32>,
@@ -1109,6 +1135,14 @@ pub fn dyn_api() -> &'static DwmApi {
             get_window_attr: load_proc("dwmapi.dll", "DwmGetWindowAttribute")
                 .map(|p| std::mem::transmute(p)),
             extend_frame: load_proc("dwmapi.dll", "DwmExtendFrameIntoClientArea")
+                .map(|p| std::mem::transmute(p)),
+            dwm_reg_thumb: load_proc("dwmapi.dll", "DwmRegisterThumbnail")
+                .map(|p| std::mem::transmute(p)),
+            dwm_unreg_thumb: load_proc("dwmapi.dll", "DwmUnregisterThumbnail")
+                .map(|p| std::mem::transmute(p)),
+            dwm_query_thumb_size: load_proc("dwmapi.dll", "DwmQueryThumbnailSourceSize")
+                .map(|p| std::mem::transmute(p)),
+            dwm_update_thumb: load_proc("dwmapi.dll", "DwmUpdateThumbnailProperties")
                 .map(|p| std::mem::transmute(p)),
             set_wca: load_proc("user32.dll", "SetWindowCompositionAttribute")
                 .map(|p| std::mem::transmute(p)),
@@ -1218,6 +1252,57 @@ pub fn dwm_extend_frame(hwnd: HWND, margins: MARGINS) {
     }
 }
 
+pub fn dwm_register_thumbnail(dst: HWND, src: HWND) -> Option<HTHUMBNAIL> {
+    unsafe {
+        let f = dyn_api().dwm_reg_thumb?;
+        let mut th: HTHUMBNAIL = 0;
+        if f(dst, src, &mut th) == 0 && th != 0 {
+            Some(th)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn dwm_unregister_thumbnail(th: HTHUMBNAIL) {
+    if th == 0 {
+        return;
+    }
+    unsafe {
+        if let Some(f) = dyn_api().dwm_unreg_thumb {
+            let _ = f(th);
+        }
+    }
+}
+
+pub fn dwm_query_thumbnail_size(th: HTHUMBNAIL) -> Option<SIZE> {
+    if th == 0 {
+        return None;
+    }
+    unsafe {
+        let f = dyn_api().dwm_query_thumb_size?;
+        let mut sz = SIZE::default();
+        if f(th, &mut sz) == 0 && sz.cx > 0 && sz.cy > 0 {
+            Some(sz)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn dwm_update_thumbnail(th: HTHUMBNAIL, props: &DWM_THUMBNAIL_PROPERTIES) -> bool {
+    if th == 0 {
+        return false;
+    }
+    unsafe {
+        if let Some(f) = dyn_api().dwm_update_thumb {
+            f(th, props) == 0
+        } else {
+            false
+        }
+    }
+}
+
 pub fn dwm_is_cloaked(hwnd: HWND) -> bool {
     unsafe {
         if let Some(f) = dyn_api().get_window_attr {
@@ -1291,16 +1376,16 @@ pub fn sync_rounded_glass_backdrop(
             crate::config::GlassBlurMode::PureClear => {
                 set_window_composition_accent(backdrop_hwnd, ACCENT_DISABLED, 0, 0);
                 // Empty region occupies 0x0 pixels so 0% DWM GPU blur work is performed
-                let rgn = CreateRoundRectRgn(0, 0, 0, 0, 0, 0);
+                let rgn = CreateRectRgn(0, 0, 0, 0);
                 SetWindowRgn(backdrop_hwnd, rgn, TRUE);
             }
             crate::config::GlassBlurMode::SoftBlur => {
-                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
+                let rgn = CreateRoundRectRgn(0, 0, bw.max(1), bh.max(1), radius * 2, radius * 2);
                 SetWindowRgn(backdrop_hwnd, rgn, TRUE);
                 set_window_composition_accent(backdrop_hwnd, ACCENT_ENABLE_BLURBEHIND, 0, 0);
             }
             crate::config::GlassBlurMode::Acrylic => {
-                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, radius * 2, radius * 2);
+                let rgn = CreateRoundRectRgn(0, 0, bw.max(1), bh.max(1), radius * 2, radius * 2);
                 SetWindowRgn(backdrop_hwnd, rgn, TRUE);
                 set_window_composition_accent(
                     backdrop_hwnd,
@@ -1310,6 +1395,46 @@ pub fn sync_rounded_glass_backdrop(
                 );
             }
         }
+    }
+}
+
+/// Ensures `backdrop_hwnd` stays strictly BEHIND `surface_hwnd` and hides it during fades/resizes
+/// so opaque DWM Acrylic slabs never flash above foreground glass or leave corner smear artifacts.
+pub fn place_glass_backdrop_behind(
+    backdrop_hwnd: HWND,
+    surface_hwnd: HWND,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    show: bool,
+) {
+    unsafe {
+        if backdrop_hwnd.is_null() || surface_hwnd.is_null() {
+            return;
+        }
+        if !show || bw <= 2 || bh <= 2 {
+            if IsWindowVisible(backdrop_hwnd) != 0 {
+                ShowWindow(backdrop_hwnd, SW_HIDE);
+            }
+            return;
+        }
+        SetWindowPos(
+            surface_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let flags = SWP_NOACTIVATE
+            | if IsWindowVisible(backdrop_hwnd) == 0 {
+                SWP_SHOWWINDOW
+            } else {
+                0
+            };
+        SetWindowPos(backdrop_hwnd, surface_hwnd, bx, by, bw, bh, flags);
     }
 }
 

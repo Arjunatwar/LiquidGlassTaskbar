@@ -160,7 +160,7 @@ impl AppDrawer {
                 0,
                 100,
                 100,
-                bd,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
                 ptr,
@@ -175,6 +175,10 @@ impl AppDrawer {
     pub fn set_catalog(&mut self, apps: Vec<InstalledApp>) {
         self.all_apps = apps;
         self.apply_filter();
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     pub fn sync_pinned_ids(&mut self, cfg: &AppConfig, icons: &mut IconCache) {
@@ -242,15 +246,7 @@ impl AppDrawer {
         self.redraw(icons);
 
         unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + self.pad as i32 + 3,
-                pill_w.round() as i32 - 6,
-                pill_h.round() as i32 - 6,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ShowWindow(self.backdrop_hwnd, SW_HIDE);
             SetWindowPos(
                 self.surface_hwnd,
                 HWND_TOPMOST,
@@ -313,22 +309,24 @@ impl AppDrawer {
         let ease = 1.0 - (1.0 - t).powi(3);
         let dy = ((1.0 - ease) * 20.0 * self.scale).round() as i32;
         let alpha = (ease * 255.0).round().clamp(12.0, 255.0) as u8;
-        unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + dy + self.pad as i32 + 3,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE,
-            );
-        }
+        let bw = (self.win_w as f32 - self.pad * 2.0).round() as i32 - 8;
+        let bh = (self.win_h as f32 - self.pad * 2.0).round() as i32 - 8;
+        let bx = self.win_x + self.pad as i32 + 4;
+        let by = self.win_y + dy + self.pad as i32 + 4;
         self.surface.present_to_layered_window_alpha(
             self.surface_hwnd,
             self.win_x,
             self.win_y + dy,
             alpha,
+        );
+        place_glass_backdrop_behind(
+            self.backdrop_hwnd,
+            self.surface_hwnd,
+            bx,
+            by,
+            bw,
+            bh,
+            t >= 0.999 && dy == 0,
         );
     }
 
@@ -356,9 +354,9 @@ impl AppDrawer {
     }
 
     fn sync_backdrop(&self, pill_w: i32, pill_h: i32) {
-        let bw = (pill_w - 6).max(10);
-        let bh = (pill_h - 6).max(10);
-        let radius = (23.5 * self.scale).round().max(4.0) as i32;
+        let bw = (pill_w - 8).max(10);
+        let bh = (pill_h - 8).max(10);
+        let radius = (22.5 * self.scale).round().max(4.0) as i32;
         let palette = self.material.glass_palette(self.see_through, self.rim_glow);
         sync_rounded_glass_backdrop(
             self.backdrop_hwnd,

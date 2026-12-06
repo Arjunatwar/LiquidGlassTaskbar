@@ -252,7 +252,7 @@ impl DockController {
                 0,
                 100,
                 100,
-                bd, // owned by backdrop so surface always stays directly above it
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
                 ptr,
@@ -381,6 +381,53 @@ impl DockController {
 
     pub fn entries(&self) -> &[DockAppEntry] {
         &self.entries
+    }
+
+    pub fn hovered_app_anchor(&self) -> Option<(usize, i32, RECT)> {
+        if !self.visible || !self.mouse_inside || matches!(self.drag_press, Some((_, _, _, true))) {
+            return None;
+        }
+        let hi = self.hovered_item?;
+        let item = self.items.get(hi)?;
+        if let DockItemKind::App(eidx) = item.kind {
+            let cx = self.win_x + (item.x + item.w * 0.5).round() as i32;
+            let rc = RECT {
+                left: self.win_x + item.x.round() as i32,
+                top: self.win_y + item.y.round() as i32,
+                right: self.win_x + (item.x + item.w).round() as i32,
+                bottom: self.win_y + (item.y + item.h).round() as i32,
+            };
+            Some((eidx, cx, rc))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_mouse_on_non_app_item(&self) -> bool {
+        if !self.visible || !self.mouse_inside {
+            return false;
+        }
+        self.hovered_item
+            .and_then(|i| self.items.get(i))
+            .map_or(false, |it| !matches!(it.kind, DockItemKind::App(_)))
+    }
+
+    pub fn app_anchor_for_idx(&self, eidx: usize) -> Option<(i32, RECT)> {
+        for item in &self.items {
+            if let DockItemKind::App(i) = item.kind {
+                if i == eidx {
+                    let cx = self.win_x + (item.x + item.w * 0.5).round() as i32;
+                    let rc = RECT {
+                        left: self.win_x + item.x.round() as i32,
+                        top: self.win_y + item.y.round() as i32,
+                        right: self.win_x + (item.x + item.w).round() as i32,
+                        bottom: self.win_y + (item.y + item.h).round() as i32,
+                    };
+                    return Some((cx, rc));
+                }
+            }
+        }
+        None
     }
 
     pub fn trigger_bounce_for_hwnd(&mut self, hwnd: HWND, cfg: &AppConfig) {
@@ -618,25 +665,16 @@ impl DockController {
     }
 
     fn show_windows(&mut self) {
-        let bx = self.win_x + self.pill_rect.X.round() as i32 + 3;
-        let by = self.win_y + self.pill_rect.Y.round() as i32 + 3;
-        let bw = (self.pill_rect.Width.round() as i32 - 6).max(12);
-        let bh = (self.pill_rect.Height.round() as i32 - 6).max(12);
+        let bx = self.win_x + self.pill_rect.X.round() as i32 + 4;
+        let by = self.win_y + self.pill_rect.Y.round() as i32 + 4;
+        let bw = (self.pill_rect.Width.round() as i32 - 8).max(12);
+        let bh = (self.pill_rect.Height.round() as i32 - 8).max(12);
         let cur_rect = (self.win_x, self.win_y, self.win_w, self.win_h);
         if self.visible && cur_rect == self.last_shown_rect {
             return;
         }
         self.last_shown_rect = cur_rect;
         unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                bx,
-                by,
-                bw,
-                bh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
             SetWindowPos(
                 self.surface_hwnd,
                 HWND_TOPMOST,
@@ -648,6 +686,9 @@ impl DockController {
             );
         }
         self.visible = true;
+        let settled = self.enter_anim >= 0.999 && self.auto_hide_progress <= 0.001;
+        place_glass_backdrop_behind(self.backdrop_hwnd, self.surface_hwnd, bx, by, bw, bh, settled);
+        self.last_bd_offset = if settled { 0 } else { i32::MIN };
     }
 
     fn rebuild_layout(&mut self, cfg: &AppConfig, force_backdrop: bool) {
@@ -1128,10 +1169,9 @@ impl DockController {
     }
 
     fn sync_backdrop_window(&mut self, cfg: &AppConfig) {
-        self.last_bd_offset = 0;
-        let bw = (self.pill_rect.Width.round() as i32 - 6).max(12);
-        let bh = (self.pill_rect.Height.round() as i32 - 6).max(12);
-        let r = (self.pill_radius - 2.5 * self.scale).round().max(4.0) as i32;
+        let bw = (self.pill_rect.Width.round() as i32 - 8).max(12);
+        let bh = (self.pill_rect.Height.round() as i32 - 8).max(12);
+        let r = (self.pill_radius - 3.5 * self.scale).round().max(4.0) as i32;
         let palette = cfg
             .material
             .glass_palette(cfg.glass_see_through, cfg.glass_rim_glow);
@@ -1143,17 +1183,11 @@ impl DockController {
             cfg.glass_blur_mode,
             palette.dwm_abgr,
         );
-        unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pill_rect.X.round() as i32 + 3,
-                self.win_y + self.pill_rect.Y.round() as i32 + 3,
-                bw,
-                bh,
-                SWP_NOACTIVATE,
-            );
-        }
+        let settled = self.visible && self.enter_anim >= 0.999 && self.auto_hide_progress <= 0.001;
+        let bx = self.win_x + self.pill_rect.X.round() as i32 + 4;
+        let by = self.win_y + self.pill_rect.Y.round() as i32 + 4;
+        place_glass_backdrop_behind(self.backdrop_hwnd, self.surface_hwnd, bx, by, bw, bh, settled);
+        self.last_bd_offset = if settled { 0 } else { i32::MIN };
     }
 
     pub fn render(&mut self, cfg: &AppConfig) {
@@ -1251,9 +1285,9 @@ impl DockController {
                     let sh = pill.Height - 16.0 * s;
                     fill_round_rect(
                         gfx,
-                        spot_x + spot_shift - 3.0 * s,
+                        spot_x + spot_shift - 5.0 * s,
                         sy,
-                        spot_w + 6.0 * s,
+                        spot_w + 10.0 * s,
                         sh,
                         18.0 * s,
                         argb(sa, 255, 255, 255),
@@ -1573,9 +1607,13 @@ impl DockController {
                                     11.5 * s
                                 };
                                 let px0 = (dx - pad_p).min(ix - pad_p);
-                                let py0 = (dy - pad_p * 0.9).min(item.y - pad_p * 0.7);
+                                let raw_py0 = (dy - pad_p * 0.9).min(item.y - pad_p * 0.7);
+                                let py0 = raw_py0.max(pill.Y + 4.0 * s);
+                                let max_bot = pill.Y + pill.Height - 4.0 * s;
                                 let pw0 = (draw_sz + pad_p * 2.0).max(item.w + pad_p * 2.0);
-                                let ph0 = (draw_sz + pad_p * 1.8).max(item.h + pad_p * 1.4);
+                                let ph0 = (draw_sz + pad_p * 1.8)
+                                    .max(item.h + pad_p * 1.4)
+                                    .min((max_bot - py0).max(16.0 * s));
                                 let is_android_app =
                                     style == TaskbarStyle::Android && matches!(item.kind, DockItemKind::App(_));
 
@@ -1692,14 +1730,18 @@ impl DockController {
                             if win_count > 1 {
                                 let bw = 15.0 * s;
                                 let bh = 13.0 * s;
-                                fill_round_rect(
+                                let bx = dx + draw_sz - bw * 0.72;
+                                let by = (dy - 2.0 * s).max(pill.Y + 3.0 * s);
+                                fill_round_rect(gfx, bx, by, bw, bh, bh * 0.5, palette.accent);
+                                draw_round_rect(
                                     gfx,
-                                    dx + draw_sz - bw * 0.75,
-                                    dy - 2.0 * s,
+                                    bx,
+                                    by,
                                     bw,
                                     bh,
                                     bh * 0.5,
-                                    palette.accent,
+                                    argb(210, 255, 255, 255),
+                                    0.9 * s,
                                 );
                                 let bfont = GpFontGuard::new(
                                     "Segoe UI Variable Text",
@@ -1714,8 +1756,8 @@ impl DockController {
                                     &win_count.min(9).to_string(),
                                     &bfont,
                                     RectF {
-                                        X: dx + draw_sz - bw * 0.75,
-                                        Y: dy - 2.0 * s,
+                                        X: bx,
+                                        Y: by,
                                         Width: bw,
                                         Height: bh,
                                     },
@@ -1724,6 +1766,7 @@ impl DockController {
                             }
 
                             if hovered_idx == Some(idx)
+                                && !is_running
                                 && !item.tooltip.is_empty()
                                 && dragged_item_idx.is_none()
                                 && drag_anim < 0.25
@@ -1828,20 +1871,8 @@ impl DockController {
         let hide_a = (1.0 - hide_p * 0.92).clamp(0.0, 1.0);
         let alpha = ((enter_a * hide_a) * 255.0).round().clamp(0.0, 255.0) as u8;
 
-        if dy != self.last_bd_offset {
-            unsafe {
-                SetWindowPos(
-                    self.backdrop_hwnd,
-                    HWND_TOPMOST,
-                    self.win_x + pill.X.round() as i32 + 3,
-                    self.win_y + dy + pill.Y.round() as i32 + 3,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE,
-                );
-            }
-            self.last_bd_offset = dy;
-        }
+        let show_bd = self.visible && dy == 0 && alpha == 255;
+        let bd_state = if show_bd { dy } else { i32::MIN };
         if dy != 0 || alpha < 255 {
             self.surface.present_to_layered_window_alpha(
                 self.surface_hwnd,
@@ -1852,6 +1883,14 @@ impl DockController {
         } else {
             self.surface
                 .present_to_layered_window(self.surface_hwnd, self.win_x, self.win_y);
+        }
+        if bd_state != self.last_bd_offset {
+            let bx = self.win_x + pill.X.round() as i32 + 4;
+            let by = self.win_y + dy + pill.Y.round() as i32 + 4;
+            let bw = (pill.Width.round() as i32 - 8).max(12);
+            let bh = (pill.Height.round() as i32 - 8).max(12);
+            place_glass_backdrop_behind(self.backdrop_hwnd, self.surface_hwnd, bx, by, bw, bh, show_bd);
+            self.last_bd_offset = bd_state;
         }
     }
 

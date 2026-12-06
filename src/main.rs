@@ -7,14 +7,15 @@ mod dock;
 mod drawer;
 mod glass;
 mod notifications;
+mod preview;
 mod studio;
 mod system_hw;
 mod win32;
 
 use apps::{
     activate_hwnd, default_pinned_apps, discover_installed_apps, enumerate_live_windows,
-    launch_app, primary_monitor_rects, resolve_dropped_path, IconCache, InstalledApp,
-    SystemStatus,
+    launch_app, maximize_and_activate_hwnd, primary_monitor_rects, resolve_dropped_path,
+    IconCache, InstalledApp, SystemStatus,
 };
 use config::{
     AppConfig, GlassBlurMode, GlassMaterial, GlassQuality, PinnedApp, SystemSnapshot, TaskbarStyle,
@@ -31,6 +32,9 @@ use dock::{
 use drawer::{AppDrawer, DrawerMouseEvent, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
 use glass::LayeredSurface;
 use notifications::{NotifAction, NotifCategory, NotificationPanel, NOTIF_FWD_BASE, WM_APP_NOTIFS_READY};
+use preview::{
+    PreviewAction, WindowPreviewStrip, PREVIEW_FWD_BASE, TIMER_PREVIEW_ANIM, TIMER_PREVIEW_TRACK,
+};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use studio::{
     StudioAction, StudioWindow, WM_APP_SHOW_STUDIO_IPC, WM_APP_STUDIO_CLICK, WM_APP_TRAY,
@@ -55,6 +59,7 @@ struct AppState {
     drawer: Box<AppDrawer>,
     control_panel: Box<ControlPanel>,
     notif_panel: Box<NotificationPanel>,
+    preview: Box<WindowPreviewStrip>,
     studio: Box<StudioWindow>,
     pending_refresh: bool,
 }
@@ -210,17 +215,24 @@ fn run_self_test() -> i32 {
         binfo.radio_on,
         binfo.devices.len()
     );
+    let thumb_struct_bytes = std::mem::size_of::<DWM_THUMBNAIL_PROPERTIES>();
     println!(
-        "Render timings: std={}ms, hq_build={}ms, cached_fastpath={}ms, config_roundtrip={}",
+        "Render timings: std={}ms, hq_build={}ms, cached_fastpath={}ms, config_roundtrip={}, thumb_struct_bytes={}",
         t1.saturating_sub(t0),
         thq.saturating_sub(t1),
         t2.saturating_sub(thq),
-        parsed.is_ok()
+        parsed.is_ok(),
+        thumb_struct_bytes
     );
 
     system_hw::shutdown_hardware_com();
     unsafe { CoUninitialize() };
-    if installed.is_empty() || entries.is_empty() || parsed.is_err() || snap_rt.is_err() {
+    if installed.is_empty()
+        || entries.is_empty()
+        || parsed.is_err()
+        || snap_rt.is_err()
+        || thumb_struct_bytes != 45
+    {
         1
     } else {
         0
@@ -245,6 +257,7 @@ fn run_preview_export(out_dir: &str) -> i32 {
     drawer.set_catalog(installed);
     let mut cp = ControlPanel::new(hinstance, std::ptr::null_mut());
     let mut notif = NotificationPanel::new(hinstance, std::ptr::null_mut());
+    let mut win_preview = WindowPreviewStrip::new(hinstance, std::ptr::null_mut());
     let mut studio = StudioWindow::new(hinstance, std::ptr::null_mut(), cfg.clone(), false);
 
     cfg.style = TaskbarStyle::Mac;
@@ -255,6 +268,9 @@ fn run_preview_export(out_dir: &str) -> i32 {
     cp.render_preview_bmp_page(&cfg, ControlPage::Wifi, &format!("{}\\preview_cp_wifi.bmp", out_dir));
     cp.render_preview_bmp_page(&cfg, ControlPage::Bluetooth, &format!("{}\\preview_cp_bt.bmp", out_dir));
     notif.render_preview_bmp(&cfg, &format!("{}\\preview_notif.bmp", out_dir));
+    if let Some(first_entry) = dock.entries().first() {
+        win_preview.render_preview_bmp(first_entry, &cfg, &format!("{}\\preview_win_cards.bmp", out_dir));
+    }
 
     cfg.style = TaskbarStyle::Android;
     dock.render_preview_bmp(
@@ -408,6 +424,7 @@ fn main() {
         drawer.set_catalog(installed.clone());
         let control_panel = ControlPanel::new(hinstance, ctrl_hwnd);
         let notif_panel = NotificationPanel::new(hinstance, ctrl_hwnd);
+        let preview = WindowPreviewStrip::new(hinstance, ctrl_hwnd);
         let show_studio_on_start = !is_autostart || args.iter().any(|a| a == "--studio");
         let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), show_studio_on_start);
 
@@ -421,6 +438,7 @@ fn main() {
             drawer,
             control_panel,
             notif_panel,
+            preview,
             studio,
             pending_refresh: false,
         });
@@ -536,6 +554,9 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     st.control_panel.backdrop_hwnd,
                     st.notif_panel.surface_hwnd,
                     st.notif_panel.backdrop_hwnd,
+                    st.preview.surface_hwnd,
+                    st.preview.backdrop_hwnd,
+                    st.preview.thumb_hwnd,
                     st.studio.hwnd,
                 ];
                 system_hw::fit_newly_shown_window(thwnd, &own);
@@ -557,12 +578,42 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 st.pending_refresh = false;
                 st.dock
                     .refresh_windows_and_redraw(&st.cfg, &mut st.icons, false);
+                if st.preview.is_visible() {
+                    if let Some(pid) = st.preview.current_app_id().map(|s| s.to_string()) {
+                        let matched = st
+                            .dock
+                            .entries()
+                            .iter()
+                            .enumerate()
+                            .find(|(_, e)| e.id == pid)
+                            .map(|(i, e)| (i, e.clone()));
+                        if let Some((eidx, entry)) = matched {
+                            if !entry.windows.is_empty() {
+                                if let Some((ax, _)) = st.dock.app_anchor_for_idx(eidx) {
+                                    st.preview.show_for_entry(
+                                        &entry,
+                                        ax,
+                                        st.dock.dock_pill_top_screen_y(),
+                                        st.dock.monitor_rect(),
+                                        &st.cfg,
+                                    );
+                                }
+                            } else {
+                                st.preview.hide();
+                            }
+                        } else {
+                            st.preview.hide();
+                        }
+                    }
+                }
             } else if wparam == TIMER_STATUS_SYNC {
                 st.dock.check_fullscreen_state(&st.cfg);
                 st.dock.refresh_status_if_changed(&st.cfg);
                 apps::refresh_hw_summary_async(hwnd);
             } else if wparam == TIMER_AUTO_HIDE_EDGE {
-                let popup_open = st.control_panel.is_visible() || st.notif_panel.is_visible();
+                let popup_open = st.control_panel.is_visible()
+                    || st.notif_panel.is_visible()
+                    || st.preview.is_visible();
                 st.dock.poll_auto_hide_edge(&st.cfg, popup_open);
             }
             0
@@ -604,14 +655,25 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     let w = &entry.windows[0];
                     if w.is_foreground && IsIconic(w.hwnd) == 0 {
                         ShowWindow(w.hwnd, SW_MINIMIZE);
+                        st.preview.hide();
                     } else {
+                        st.preview.hide();
                         activate_hwnd(w.hwnd);
                     }
-                } else if let Some(pos) = entry.windows.iter().position(|w| w.is_foreground) {
-                    let next = &entry.windows[(pos + 1) % entry.windows.len()];
-                    activate_hwnd(next.hwnd);
                 } else {
-                    activate_hwnd(entry.windows[0].hwnd);
+                    // Multiple windows open: show the Liquid Glass Live Preview Strip chooser above the Dock icon
+                    if let Some((ax, _)) = st.dock.app_anchor_for_idx(eidx) {
+                        st.drawer.hide();
+                        st.control_panel.hide();
+                        st.notif_panel.hide();
+                        st.preview.show_for_entry(
+                            &entry,
+                            ax,
+                            st.dock.dock_pill_top_screen_y(),
+                            st.dock.monitor_rect(),
+                            &st.cfg,
+                        );
+                    }
                 }
             }
             0
@@ -635,6 +697,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_OPEN_GLASS_CONTROLLER => {
             st.drawer.hide();
             st.notif_panel.hide();
+            st.preview.hide();
             st.control_panel.open_page(
                 ControlPage::LiquidGlass,
                 st.dock.monitor_rect(),
@@ -647,6 +710,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_TOGGLE_DRAWER => {
             st.control_panel.hide();
             st.notif_panel.hide();
+            st.preview.hide();
             st.drawer.toggle(
                 st.dock.monitor_rect(),
                 st.dock.dock_pill_top_screen_y(),
@@ -658,6 +722,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_TOGGLE_CONTROL_PANEL => {
             st.drawer.hide();
             st.notif_panel.hide();
+            st.preview.hide();
             st.control_panel.toggle(
                 st.dock.monitor_rect(),
                 st.dock.status_pill_center_x(),
@@ -669,6 +734,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_APP_TOGGLE_NOTIFICATIONS => {
             st.drawer.hide();
             st.control_panel.hide();
+            st.preview.hide();
             st.notif_panel.toggle(
                 st.dock.monitor_rect(),
                 st.dock.status_pill_center_x(),
@@ -966,15 +1032,22 @@ unsafe extern "system" fn ctrl_wnd_proc(
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
             match orig {
-                WM_MOUSEMOVE => st.dock.handle_mouse_move(x, y, &st.cfg),
+                WM_MOUSEMOVE => {
+                    st.dock.handle_mouse_move(x, y, &st.cfg);
+                    sync_dock_hover_preview(st);
+                }
                 WM_MOUSELEAVE => st.dock.handle_mouse_leave(&st.cfg),
-                WM_LBUTTONDOWN => st.dock.handle_mouse_down(x, y, &st.cfg),
+                WM_LBUTTONDOWN => {
+                    st.dock.handle_mouse_down(x, y, &st.cfg);
+                }
                 WM_LBUTTONUP => st.dock.handle_mouse_up(x, y, &st.cfg),
                 WM_CAPTURECHANGED => st.dock.handle_capture_changed(&st.cfg),
                 WM_MBUTTONUP => st.dock.handle_click(x, y, true, &st.cfg),
-                WM_RBUTTONUP => st
-                    .dock
-                    .handle_right_click(x, y, &mut st.cfg, &mut st.icons),
+                WM_RBUTTONUP => {
+                    st.preview.hide();
+                    st.dock
+                        .handle_right_click(x, y, &mut st.cfg, &mut st.icons);
+                }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam >> 16) as u16) as i16;
                     let mut pt = POINT { x, y };
@@ -982,6 +1055,36 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     st.dock.handle_scroll(pt.x, pt.y, delta);
                 }
                 WM_TIMER if wparam == dock::TIMER_ANIM => st.dock.handle_anim_tick(&st.cfg),
+                _ => {}
+            }
+            0
+        }
+        m if m >= PREVIEW_FWD_BASE && m < PREVIEW_FWD_BASE + 0x400 => {
+            let orig = m - PREVIEW_FWD_BASE;
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            match orig {
+                WM_MOUSEMOVE => st.preview.handle_mouse_move(x, y, &st.cfg),
+                WM_LBUTTONUP => match st.preview.handle_click(x, y) {
+                    PreviewAction::ActivateMaximize(whwnd) => {
+                        st.preview.hide();
+                        maximize_and_activate_hwnd(whwnd);
+                    }
+                    PreviewAction::CloseWindow(whwnd) => {
+                        apps::close_window(whwnd);
+                    }
+                    PreviewAction::None => {}
+                },
+                WM_TIMER if wparam == TIMER_PREVIEW_ANIM => {
+                    st.preview.handle_anim_tick(&st.cfg);
+                }
+                WM_TIMER if wparam == TIMER_PREVIEW_TRACK => {
+                    let dock_id = st
+                        .dock
+                        .hovered_app_anchor()
+                        .and_then(|(eidx, _, _)| st.dock.entries().get(eidx).map(|e| e.id.as_str()));
+                    st.preview.poll_hover_cursor(dock_id);
+                }
                 _ => {}
             }
             0
@@ -1108,6 +1211,7 @@ fn set_style(st: &mut AppState, style: TaskbarStyle) {
     st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
     st.control_panel.refresh_with_cfg(&st.cfg);
     st.notif_panel.refresh_with_cfg(&st.cfg);
+    st.preview.hide();
 }
 
 fn undo_last_change(st: &mut AppState) {
@@ -1123,6 +1227,7 @@ fn undo_last_change(st: &mut AppState) {
         st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
         st.control_panel.refresh_with_cfg(&st.cfg);
         st.notif_panel.refresh_with_cfg(&st.cfg);
+        st.preview.refresh_with_cfg(&st.cfg);
     } else {
         st.studio.sync_state_and_repaint(
             &st.cfg,
@@ -1146,6 +1251,7 @@ fn toggle_glass_quality(st: &mut AppState) {
         .refresh_windows_and_redraw(&st.cfg, &mut st.icons, true);
     st.control_panel.refresh_with_cfg(&st.cfg);
     st.notif_panel.refresh_with_cfg(&st.cfg);
+    st.preview.refresh_with_cfg(&st.cfg);
 }
 
 fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWND) {
@@ -1283,6 +1389,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
+                st.preview.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetSeeThrough(v) => {
@@ -1295,6 +1402,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.dock.refresh_glass_backdrop(&st.cfg);
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
+                st.preview.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetRimGlow(v) => {
@@ -1305,6 +1413,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.dock.render(&st.cfg);
                 st.control_panel.redraw(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
+                st.preview.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetBlurMode(bm) => {
@@ -1317,6 +1426,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
+                st.preview.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::ResetGlassDefaults => {
@@ -1332,6 +1442,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
             st.dock.apply_style_and_refresh(&st.cfg, &mut st.icons);
             st.control_panel.refresh_with_cfg(&st.cfg);
             st.notif_panel.refresh_with_cfg(&st.cfg);
+            st.preview.refresh_with_cfg(&st.cfg);
         }
         ControlAction::OpenStudio => {
             st.control_panel.hide();
@@ -1406,6 +1517,34 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
     }
 }
 
+fn sync_dock_hover_preview(st: &mut AppState) {
+    if st.control_panel.is_visible()
+        || st.notif_panel.is_visible()
+        || st.drawer.is_visible()
+    {
+        st.preview.hide();
+        return;
+    }
+    if let Some((eidx, ax, _)) = st.dock.hovered_app_anchor() {
+        if let Some(entry) = st.dock.entries().get(eidx).cloned() {
+            if !entry.windows.is_empty() {
+                st.preview.show_for_entry(
+                    &entry,
+                    ax,
+                    st.dock.dock_pill_top_screen_y(),
+                    st.dock.monitor_rect(),
+                    &st.cfg,
+                );
+                return;
+            }
+        }
+        // Hovered a non-running app icon: close preview cleanly
+        st.preview.hide();
+    } else if st.dock.is_mouse_on_non_app_item() {
+        st.preview.hide();
+    }
+}
+
 fn sync_notif_badge(st: &mut AppState) {
     st.dock
         .set_notif_badge(st.notif_panel.unread_count(), st.notif_panel.is_dnd(), &st.cfg);
@@ -1450,6 +1589,7 @@ fn pin_app_to_dock_at(st: &mut AppState, app: PinnedApp, slot: Option<usize>, qu
 }
 
 fn perform_full_rollback(st: &mut AppState) {
+    st.preview.hide();
     st.control_panel.hide();
     st.notif_panel.hide();
     st.drawer.hide();

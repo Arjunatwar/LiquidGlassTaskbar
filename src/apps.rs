@@ -1204,6 +1204,110 @@ pub unsafe fn activate_hwnd(hwnd: HWND) {
     }
 }
 
+pub unsafe fn maximize_and_activate_hwnd(hwnd: HWND) {
+    if IsWindow(hwnd) == 0 {
+        return;
+    }
+    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    activate_hwnd(hwnd);
+}
+
+pub unsafe fn capture_window_snapshot_bitmap(hwnd: HWND) -> Option<IconBitmap> {
+    if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc) == 0 {
+        return None;
+    }
+    let w = (rc.right - rc.left).clamp(16, 2400);
+    let h = (rc.bottom - rc.top).clamp(16, 1600);
+    if w <= 24 || h <= 24 {
+        return None;
+    }
+
+    let screen_dc = GetDC(std::ptr::null_mut());
+    if screen_dc.is_null() {
+        return None;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hbmp = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits_ptr, std::ptr::null_mut(), 0);
+    if hbmp.is_null() || bits_ptr.is_null() {
+        if !hbmp.is_null() {
+            DeleteObject(hbmp);
+        }
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        return None;
+    }
+    let old = SelectObject(mem_dc, hbmp);
+    let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+        || PrintWindow(hwnd, mem_dc, 0) != 0;
+    GdiFlush();
+
+    let mut out_bmp: Option<IconBitmap> = None;
+    if ok {
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
+        let mut non_zero = false;
+        for chunk in pixels.chunks_exact_mut(4) {
+            if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
+                non_zero = true;
+            }
+            if chunk[3] == 0 {
+                chunk[3] = 255;
+            }
+        }
+        if non_zero {
+            let mut gp: *mut GpBitmap = std::ptr::null_mut();
+            if (gdip().create_bitmap_scan0)(
+                w,
+                h,
+                w * 4,
+                PIXEL_FORMAT_32BPP_ARGB,
+                bits_ptr as *const u8,
+                &mut gp,
+            ) == 0
+                && !gp.is_null()
+            {
+                let mut copied: *mut GpBitmap = std::ptr::null_mut();
+                if (gdip().create_bitmap_scan0)(w, h, 0, PIXEL_FORMAT_32BPP_PARGB, std::ptr::null(), &mut copied)
+                    == 0
+                    && !copied.is_null()
+                {
+                    let mut gfx: *mut GpGraphics = std::ptr::null_mut();
+                    if (gdip().get_image_graphics)(copied, &mut gfx) == 0 && !gfx.is_null() {
+                        (gdip().set_interpolation_mode)(gfx, INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC);
+                        (gdip().draw_image_rect)(gfx, gp, 0.0, 0.0, w as f32, h as f32);
+                        (gdip().delete_graphics)(gfx);
+                        out_bmp = Some(IconBitmap {
+                            gp_bitmap: copied,
+                            width: w as u32,
+                            height: h as u32,
+                        });
+                    } else {
+                        (gdip().dispose_image)(copied);
+                    }
+                }
+                (gdip().dispose_image)(gp);
+            }
+        }
+    }
+
+    SelectObject(mem_dc, old);
+    DeleteObject(hbmp);
+    DeleteDC(mem_dc);
+    ReleaseDC(std::ptr::null_mut(), screen_dc);
+    out_bmp
+}
+
 pub fn close_window(hwnd: HWND) {
     unsafe {
         if IsWindow(hwnd) != 0 {

@@ -224,7 +224,7 @@ impl ControlPanel {
                 0,
                 100,
                 100,
-                bd,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
                 ptr,
@@ -452,23 +452,13 @@ impl ControlPanel {
         self.dock_top_y = dock_top_y;
 
         self.recompute_bounds(cfg);
-        let pw = self.win_w - (self.pad * 2.0).round() as i32;
-        let ph = self.win_h - (self.pad * 2.0).round() as i32;
 
         self.visible = true;
         self.open_anim = 0.0;
         self.redraw(cfg);
 
         unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + self.pad as i32 + 3,
-                (pw - 6).max(10),
-                (ph - 6).max(10),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ShowWindow(self.backdrop_hwnd, SW_HIDE);
             SetWindowPos(
                 self.surface_hwnd,
                 HWND_TOPMOST,
@@ -496,11 +486,11 @@ impl ControlPanel {
     }
 
     fn sync_backdrop(&self, cfg: &AppConfig, pill_w: i32, pill_h: i32) {
-        let bw = (pill_w - 6).max(10);
-        let bh = (pill_h - 6).max(10);
+        let bw = (pill_w - 8).max(10);
+        let bh = (pill_h - 8).max(10);
         let r = match self.style {
-            TaskbarStyle::Mac => (21.5 * self.scale).round().max(4.0) as i32,
-            _ => (25.5 * self.scale).round().max(4.0) as i32,
+            TaskbarStyle::Mac => (20.5 * self.scale).round().max(4.0) as i32,
+            _ => (24.5 * self.scale).round().max(4.0) as i32,
         };
         let palette = self
             .material
@@ -576,7 +566,7 @@ impl ControlPanel {
             self.page_anim = 1.0;
             self.wifi_knob = wt;
             self.bt_knob = bt;
-            self.present_animated();
+            self.redraw(cfg);
             if self.anim_running {
                 unsafe { KillTimer(self.surface_hwnd, TIMER_CP_ANIM) };
                 self.anim_running = false;
@@ -593,19 +583,16 @@ impl ControlPanel {
         let ease = 1.0 - (1.0 - t).powi(3);
         let dy = ((1.0 - ease) * 18.0 * self.scale).round() as i32;
         let alpha = (ease * 255.0).round().clamp(12.0, 255.0) as u8;
-        unsafe {
-            SetWindowPos(
-                self.backdrop_hwnd,
-                HWND_TOPMOST,
-                self.win_x + self.pad as i32 + 3,
-                self.win_y + dy + self.pad as i32 + 3,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE,
-            );
-        }
+        let pw = (self.win_w as f32 - self.pad * 2.0).round() as i32;
+        let ph = (self.win_h as f32 - self.pad * 2.0).round() as i32;
+        let bw = (pw - 8).max(10);
+        let bh = (ph - 8).max(10);
+        let bx = self.win_x + self.pad as i32 + 4;
+        let by = self.win_y + dy + self.pad as i32 + 4;
         self.surface
             .present_to_layered_window_alpha(self.surface_hwnd, self.win_x, self.win_y + dy, alpha);
+        let show_bd = t >= 0.999 && dy == 0 && self.page_anim >= 0.999;
+        place_glass_backdrop_behind(self.backdrop_hwnd, self.surface_hwnd, bx, by, bw, bh, show_bd);
     }
 
     pub fn redraw(&mut self, cfg: &AppConfig) {
@@ -1627,10 +1614,19 @@ unsafe fn draw_mac_slider_card(
         fill_w,
         track_h,
         track_h * 0.5,
-        argb(235, 255, 255, 255),
+        argb(215, 114, 210, 255),
     );
     let knob_r = 7.5 * s;
     let kx = (track_x + fill_w - track_h * 0.5).clamp(track_x + knob_r, track_x + track_w - knob_r);
+    fill_round_rect(
+        gfx,
+        kx - knob_r - 1.0 * s,
+        track_y + track_h * 0.5 - knob_r - 1.0 * s,
+        knob_r * 2.0 + 2.0 * s,
+        knob_r * 2.0 + 2.0 * s,
+        knob_r + 1.0 * s,
+        argb(46, 0, 0, 0),
+    );
     fill_round_rect(
         gfx,
         kx - knob_r,
@@ -2317,7 +2313,7 @@ unsafe fn draw_subpanel_header(
             };
             fill_round_rect(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, track_col);
             draw_round_rect(gfx, tr.X, tr.Y, tr.Width, tr.Height, 13.0 * s, argb(110, 255, 255, 255), 1.0 * s);
-            let kx = tr.X + 4.0 * s + k * (tw - 24.0 * s);
+            let kx = tr.X + 4.0 * s + k * (tw - 26.0 * s);
             fill_round_rect(gfx, kx, tr.Y + 4.0 * s, 18.0 * s, 18.0 * s, 9.0 * s, argb(255, 255, 255, 255));
             let tf = GpFontGuard::new(
                 "Segoe UI Variable Text",

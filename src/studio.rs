@@ -1593,9 +1593,11 @@ impl StudioWindow {
             let open_lbl = to_wide("Open Liquid Glass Studio");
             let glass_lbl = to_wide("Liquid Glass Controller...");
             let notif_lbl = to_wide("Notification Center...");
+            let tray_lbl = to_wide("Hidden Background Apps (^)");
             AppendMenuW(hmenu, MF_STRING, 1, open_lbl.as_ptr());
             AppendMenuW(hmenu, MF_STRING, 2, glass_lbl.as_ptr());
             AppendMenuW(hmenu, MF_STRING, 3, notif_lbl.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, 4, tray_lbl.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
             let add_st = |id: usize, name: &str, active: bool| {

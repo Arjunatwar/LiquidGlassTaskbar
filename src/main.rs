@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod bg_tray;
 mod config;
 mod control_panel;
 mod dock;
@@ -13,10 +14,12 @@ mod system_hw;
 mod win32;
 
 use apps::{
-    activate_hwnd, default_pinned_apps, discover_installed_apps, enumerate_live_windows,
-    launch_app, maximize_and_activate_hwnd, primary_monitor_rects, resolve_dropped_path,
-    IconCache, InstalledApp, SystemStatus,
+    activate_background_tray_app, activate_hwnd, default_pinned_apps,
+    discover_background_tray_apps, discover_installed_apps, enumerate_live_windows, launch_app,
+    maximize_and_activate_hwnd, open_native_windows_tray_overflow, primary_monitor_rects,
+    resolve_dropped_path, IconCache, InstalledApp, SystemStatus,
 };
+use bg_tray::{BackgroundTrayPopup, TrayPopupAction, BG_TRAY_FWD_BASE, WM_APP_BG_TRAY_CLOSED};
 use config::{
     AppConfig, GlassBlurMode, GlassMaterial, GlassQuality, PinnedApp, SystemSnapshot, TaskbarStyle,
 };
@@ -27,7 +30,8 @@ use dock::{
     WM_APP_DOCK_REORDER, WM_APP_EXIT_APP, WM_APP_FULL_ROLLBACK,
     WM_APP_OPEN_GLASS_CONTROLLER, WM_APP_OPEN_STUDIO, WM_APP_SET_STYLE_ID,
     WM_APP_TOGGLE_CONTROL_PANEL, WM_APP_TOGGLE_DRAWER, WM_APP_TOGGLE_GLASS_QUALITY,
-    WM_APP_TOGGLE_NOTIFICATIONS, WM_APP_UNDO_CHANGE, WM_APP_VOLUME_DELTA,
+    WM_APP_TOGGLE_BG_TRAY, WM_APP_TOGGLE_NOTIFICATIONS, WM_APP_UNDO_CHANGE,
+    WM_APP_VOLUME_DELTA,
 };
 use drawer::{AppDrawer, DrawerMouseEvent, DRAWER_FWD_BASE, WM_APP_DRAWER_PIN_CHANGED};
 use glass::LayeredSurface;
@@ -60,6 +64,7 @@ struct AppState {
     control_panel: Box<ControlPanel>,
     notif_panel: Box<NotificationPanel>,
     preview: Box<WindowPreviewStrip>,
+    bg_tray: Box<BackgroundTrayPopup>,
     studio: Box<StudioWindow>,
     pending_refresh: bool,
 }
@@ -258,6 +263,7 @@ fn run_preview_export(out_dir: &str) -> i32 {
     let mut cp = ControlPanel::new(hinstance, std::ptr::null_mut());
     let mut notif = NotificationPanel::new(hinstance, std::ptr::null_mut());
     let mut win_preview = WindowPreviewStrip::new(hinstance, std::ptr::null_mut());
+    let mut bg_tray = BackgroundTrayPopup::new(hinstance, std::ptr::null_mut());
     let mut studio = StudioWindow::new(hinstance, std::ptr::null_mut(), cfg.clone(), false);
 
     cfg.style = TaskbarStyle::Mac;
@@ -271,6 +277,12 @@ fn run_preview_export(out_dir: &str) -> i32 {
     if let Some(first_entry) = dock.entries().first() {
         win_preview.render_preview_bmp(first_entry, &cfg, &format!("{}\\preview_win_cards.bmp", out_dir));
     }
+    let sample_bg_apps = discover_background_tray_apps(&mut icons, &enumerate_live_windows());
+    bg_tray.render_preview_bmp(
+        sample_bg_apps,
+        &cfg,
+        &format!("{}\\preview_bg_tray.bmp", out_dir),
+    );
 
     cfg.style = TaskbarStyle::Android;
     dock.render_preview_bmp(
@@ -425,6 +437,7 @@ fn main() {
         let control_panel = ControlPanel::new(hinstance, ctrl_hwnd);
         let notif_panel = NotificationPanel::new(hinstance, ctrl_hwnd);
         let preview = WindowPreviewStrip::new(hinstance, ctrl_hwnd);
+        let bg_tray = BackgroundTrayPopup::new(hinstance, ctrl_hwnd);
         let show_studio_on_start = !is_autostart || args.iter().any(|a| a == "--studio");
         let studio = StudioWindow::new(hinstance, ctrl_hwnd, cfg.clone(), show_studio_on_start);
 
@@ -439,6 +452,7 @@ fn main() {
             control_panel,
             notif_panel,
             preview,
+            bg_tray,
             studio,
             pending_refresh: false,
         });
@@ -557,6 +571,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                     st.preview.surface_hwnd,
                     st.preview.backdrop_hwnd,
                     st.preview.thumb_hwnd,
+                    st.bg_tray.surface_hwnd,
+                    st.bg_tray.backdrop_hwnd,
                     st.studio.hwnd,
                 ];
                 system_hw::fit_newly_shown_window(thwnd, &own);
@@ -613,6 +629,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
             } else if wparam == TIMER_AUTO_HIDE_EDGE {
                 let popup_open = st.control_panel.is_visible()
                     || st.notif_panel.is_visible()
+                    || st.bg_tray.is_visible()
                     || st.preview.is_visible();
                 st.dock.poll_auto_hide_edge(&st.cfg, popup_open);
             }
@@ -666,6 +683,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         st.drawer.hide();
                         st.control_panel.hide();
                         st.notif_panel.hide();
+                        st.bg_tray.hide();
+                        st.dock.set_bg_tray_open(false, &st.cfg);
                         st.preview.show_for_entry(
                             &entry,
                             ax,
@@ -698,6 +717,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
             st.drawer.hide();
             st.notif_panel.hide();
             st.preview.hide();
+            st.bg_tray.hide();
+            st.dock.set_bg_tray_open(false, &st.cfg);
             st.control_panel.open_page(
                 ControlPage::LiquidGlass,
                 st.dock.monitor_rect(),
@@ -711,6 +732,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
             st.control_panel.hide();
             st.notif_panel.hide();
             st.preview.hide();
+            st.bg_tray.hide();
+            st.dock.set_bg_tray_open(false, &st.cfg);
             st.drawer.toggle(
                 st.dock.monitor_rect(),
                 st.dock.dock_pill_top_screen_y(),
@@ -723,6 +746,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
             st.drawer.hide();
             st.notif_panel.hide();
             st.preview.hide();
+            st.bg_tray.hide();
+            st.dock.set_bg_tray_open(false, &st.cfg);
             st.control_panel.toggle(
                 st.dock.monitor_rect(),
                 st.dock.status_pill_center_x(),
@@ -735,6 +760,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
             st.drawer.hide();
             st.control_panel.hide();
             st.preview.hide();
+            st.bg_tray.hide();
+            st.dock.set_bg_tray_open(false, &st.cfg);
             st.notif_panel.toggle(
                 st.dock.monitor_rect(),
                 st.dock.status_pill_center_x(),
@@ -742,6 +769,33 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 &st.cfg,
             );
             sync_notif_badge(st);
+            0
+        }
+        WM_APP_TOGGLE_BG_TRAY => {
+            if wparam == 1 {
+                st.bg_tray.hide();
+                st.dock.set_bg_tray_open(false, &st.cfg);
+                open_native_windows_tray_overflow();
+            } else {
+                st.drawer.hide();
+                st.control_panel.hide();
+                st.notif_panel.hide();
+                st.preview.hide();
+                let live = enumerate_live_windows();
+                let tray_apps = discover_background_tray_apps(&mut st.icons, &live);
+                let open = st.bg_tray.toggle(
+                    tray_apps,
+                    st.dock.monitor_rect(),
+                    st.dock.tray_btn_center_x(),
+                    st.dock.dock_pill_top_screen_y(),
+                    &st.cfg,
+                );
+                st.dock.set_bg_tray_open(open, &st.cfg);
+            }
+            0
+        }
+        WM_APP_BG_TRAY_CLOSED => {
+            st.dock.set_bg_tray_open(false, &st.cfg);
             0
         }
         WM_APP_NOTIFS_READY => {
@@ -826,6 +880,9 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         2 => {
                             st.drawer.hide();
                             st.notif_panel.hide();
+                            st.preview.hide();
+                            st.bg_tray.hide();
+                            st.dock.set_bg_tray_open(false, &st.cfg);
                             st.control_panel.open_page(
                                 ControlPage::LiquidGlass,
                                 st.dock.monitor_rect(),
@@ -837,6 +894,9 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         3 => {
                             st.drawer.hide();
                             st.control_panel.hide();
+                            st.preview.hide();
+                            st.bg_tray.hide();
+                            st.dock.set_bg_tray_open(false, &st.cfg);
                             st.notif_panel.toggle(
                                 st.dock.monitor_rect(),
                                 st.dock.status_pill_center_x(),
@@ -844,6 +904,22 @@ unsafe extern "system" fn ctrl_wnd_proc(
                                 &st.cfg,
                             );
                             sync_notif_badge(st);
+                        }
+                        4 => {
+                            st.drawer.hide();
+                            st.control_panel.hide();
+                            st.notif_panel.hide();
+                            st.preview.hide();
+                            let live = enumerate_live_windows();
+                            let tray_apps = discover_background_tray_apps(&mut st.icons, &live);
+                            let open = st.bg_tray.toggle(
+                                tray_apps,
+                                st.dock.monitor_rect(),
+                                st.dock.tray_btn_center_x(),
+                                st.dock.dock_pill_top_screen_y(),
+                                &st.cfg,
+                            );
+                            st.dock.set_bg_tray_open(open, &st.cfg);
                         }
                         10 => set_style(st, TaskbarStyle::Mac),
                         11 => set_style(st, TaskbarStyle::Android),
@@ -999,6 +1075,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                         if !st.cfg.style.is_custom_dock() {
                             set_style(st, TaskbarStyle::Android);
                         }
+                        st.bg_tray.hide();
+                        st.dock.set_bg_tray_open(false, &st.cfg);
                         st.drawer.toggle(
                             st.dock.monitor_rect(),
                             st.dock.dock_pill_top_screen_y(),
@@ -1045,6 +1123,8 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 WM_MBUTTONUP => st.dock.handle_click(x, y, true, &st.cfg),
                 WM_RBUTTONUP => {
                     st.preview.hide();
+                    st.bg_tray.hide();
+                    st.dock.set_bg_tray_open(false, &st.cfg);
                     st.dock
                         .handle_right_click(x, y, &mut st.cfg, &mut st.icons);
                 }
@@ -1160,6 +1240,58 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             0
         }
+        m if m >= BG_TRAY_FWD_BASE && m < BG_TRAY_FWD_BASE + 0x400 => {
+            let orig = m - BG_TRAY_FWD_BASE;
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let mut action = TrayPopupAction::None;
+            match orig {
+                WM_MOUSEMOVE => st.bg_tray.handle_mouse_move(x, y, &st.cfg),
+                WM_LBUTTONUP => action = st.bg_tray.handle_click(x, y),
+                WM_RBUTTONUP => action = st.bg_tray.handle_right_click(x, y),
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    st.bg_tray.handle_scroll(delta, &st.cfg);
+                }
+                WM_TIMER => st.bg_tray.handle_anim_tick(&st.cfg),
+                _ => {}
+            }
+            match action {
+                TrayPopupAction::ActivateApp(idx) => {
+                    if let Some(app) = st.bg_tray.app_at(idx).cloned() {
+                        st.bg_tray.hide();
+                        st.dock.set_bg_tray_open(false, &st.cfg);
+                        if app.pids.contains(&std::process::id()) {
+                            st.studio.show_and_focus();
+                        } else {
+                            activate_background_tray_app(&app);
+                        }
+                    }
+                }
+                TrayPopupAction::OpenStudio => {
+                    st.bg_tray.hide();
+                    st.dock.set_bg_tray_open(false, &st.cfg);
+                    st.studio.show_and_focus();
+                }
+                TrayPopupAction::OpenNativeOverflow => {
+                    st.bg_tray.hide();
+                    st.dock.set_bg_tray_open(false, &st.cfg);
+                    open_native_windows_tray_overflow();
+                }
+                TrayPopupAction::OpenTraySettings => {
+                    st.bg_tray.hide();
+                    st.dock.set_bg_tray_open(false, &st.cfg);
+                    open_uri("ms-settings:taskbar");
+                }
+                TrayPopupAction::RefreshApps => {
+                    let live = enumerate_live_windows();
+                    let tray_apps = discover_background_tray_apps(&mut st.icons, &live);
+                    st.bg_tray.set_apps_and_redraw(tray_apps, &st.cfg);
+                }
+                TrayPopupAction::None => {}
+            }
+            0
+        }
         m if m >= CP_FWD_BASE && m < CP_FWD_BASE + 0x400 => {
             let orig = m - CP_FWD_BASE;
             let x = (lparam as i16) as i32;
@@ -1212,6 +1344,8 @@ fn set_style(st: &mut AppState, style: TaskbarStyle) {
     st.control_panel.refresh_with_cfg(&st.cfg);
     st.notif_panel.refresh_with_cfg(&st.cfg);
     st.preview.hide();
+    st.bg_tray.hide();
+    st.dock.set_bg_tray_open(false, &st.cfg);
 }
 
 fn undo_last_change(st: &mut AppState) {
@@ -1228,6 +1362,7 @@ fn undo_last_change(st: &mut AppState) {
         st.control_panel.refresh_with_cfg(&st.cfg);
         st.notif_panel.refresh_with_cfg(&st.cfg);
         st.preview.refresh_with_cfg(&st.cfg);
+        st.bg_tray.refresh_with_cfg(&st.cfg);
     } else {
         st.studio.sync_state_and_repaint(
             &st.cfg,
@@ -1252,6 +1387,7 @@ fn toggle_glass_quality(st: &mut AppState) {
     st.control_panel.refresh_with_cfg(&st.cfg);
     st.notif_panel.refresh_with_cfg(&st.cfg);
     st.preview.refresh_with_cfg(&st.cfg);
+    st.bg_tray.refresh_with_cfg(&st.cfg);
 }
 
 fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWND) {
@@ -1359,6 +1495,8 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
         ControlAction::NotificationCenter => {
             st.control_panel.hide();
             st.drawer.hide();
+            st.bg_tray.hide();
+            st.dock.set_bg_tray_open(false, &st.cfg);
             st.notif_panel.toggle(
                 st.dock.monitor_rect(),
                 st.dock.status_pill_center_x(),
@@ -1390,6 +1528,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
                 st.preview.refresh_with_cfg(&st.cfg);
+                st.bg_tray.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetSeeThrough(v) => {
@@ -1403,6 +1542,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
                 st.preview.refresh_with_cfg(&st.cfg);
+                st.bg_tray.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetRimGlow(v) => {
@@ -1414,6 +1554,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.control_panel.redraw(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
                 st.preview.refresh_with_cfg(&st.cfg);
+                st.bg_tray.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::SetBlurMode(bm) => {
@@ -1427,6 +1568,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
                 st.control_panel.refresh_with_cfg(&st.cfg);
                 st.notif_panel.refresh_with_cfg(&st.cfg);
                 st.preview.refresh_with_cfg(&st.cfg);
+                st.bg_tray.refresh_with_cfg(&st.cfg);
             }
         }
         ControlAction::ResetGlassDefaults => {
@@ -1443,6 +1585,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
             st.control_panel.refresh_with_cfg(&st.cfg);
             st.notif_panel.refresh_with_cfg(&st.cfg);
             st.preview.refresh_with_cfg(&st.cfg);
+            st.bg_tray.refresh_with_cfg(&st.cfg);
         }
         ControlAction::OpenStudio => {
             st.control_panel.hide();
@@ -1520,6 +1663,7 @@ fn handle_control_action(st: &mut AppState, act: ControlAction, notify_hwnd: HWN
 fn sync_dock_hover_preview(st: &mut AppState) {
     if st.control_panel.is_visible()
         || st.notif_panel.is_visible()
+        || st.bg_tray.is_visible()
         || st.drawer.is_visible()
     {
         st.preview.hide();
@@ -1590,6 +1734,7 @@ fn pin_app_to_dock_at(st: &mut AppState, app: PinnedApp, slot: Option<usize>, qu
 
 fn perform_full_rollback(st: &mut AppState) {
     st.preview.hide();
+    st.bg_tray.hide();
     st.control_panel.hide();
     st.notif_panel.hide();
     st.drawer.hide();

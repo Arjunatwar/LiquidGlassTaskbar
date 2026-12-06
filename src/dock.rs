@@ -5,10 +5,10 @@ use crate::apps::{
 use crate::config::{AppConfig, DockSize, GlassQuality, PinnedApp, TaskbarStyle};
 use crate::glass::{
     argb, draw_android_drawer_icon, draw_android_nav_icon, draw_app_icon, draw_glyph_bell,
-    draw_mac_launchpad_icon, draw_mac_trash_icon, draw_round_rect, draw_search_icon,
-    draw_status_cluster_icons, draw_text, draw_win_taskview_icon, draw_windows_logo_icon,
-    fill_round_rect, measure_text_width, GlassAppearance, GpBrushGuard, GpFontGuard,
-    LayeredSurface,
+    draw_glyph_chevron_up, draw_mac_launchpad_icon, draw_mac_trash_icon, draw_round_rect,
+    draw_search_icon, draw_status_cluster_icons, draw_text, draw_win_taskview_icon,
+    draw_windows_logo_icon, fill_round_rect, measure_text_width, GlassAppearance, GpBrushGuard,
+    GpFontGuard, LayeredSurface,
 };
 use crate::win32::*;
 use std::ffi::c_void;
@@ -31,6 +31,7 @@ pub const WM_APP_TOGGLE_NOTIFICATIONS: u32 = WM_APP + 22;
 pub const WM_APP_DOCK_DROP_PIN: u32 = WM_APP + 23;
 pub const WM_APP_DOCK_REORDER: u32 = WM_APP + 24;
 pub const WM_APP_DOCK_OLE_DRAG_OVER: u32 = WM_APP + 25;
+pub const WM_APP_TOGGLE_BG_TRAY: u32 = WM_APP + 26;
 pub const DOCK_FWD_BASE: u32 = WM_APP + 0x2000;
 
 static DOCK_PENDING_DROPS: OnceLock<Mutex<Vec<(String, Option<(i32, i32)>)>>> = OnceLock::new();
@@ -87,6 +88,7 @@ pub struct DockController {
     win_w: i32,
     win_h: i32,
     pill_rect: RectF,
+    tray_btn_rect: RectF,
     bell_rect: RectF,
     pill_radius: f32,
     hovered_item: Option<usize>,
@@ -108,6 +110,7 @@ pub struct DockController {
     status: SystemStatus,
     notif_unread: usize,
     notif_dnd: bool,
+    bg_tray_open: bool,
     drag_drop_x: Option<f32>,
     last_drag_drop_x: f32,
     drag_drop_label: Option<String>,
@@ -154,6 +157,7 @@ impl DockController {
             win_w: 400,
             win_h: 110,
             pill_rect: RectF::default(),
+            tray_btn_rect: RectF::default(),
             bell_rect: RectF::default(),
             pill_radius: 22.0,
             hovered_item: None,
@@ -175,6 +179,7 @@ impl DockController {
             status: SystemStatus::query_fast(),
             notif_unread: 0,
             notif_dnd: false,
+            bg_tray_open: false,
             drag_drop_x: None,
             last_drag_drop_x: 200.0,
             drag_drop_label: None,
@@ -280,6 +285,23 @@ impl DockController {
             if self.visible && cfg.style.is_custom_dock() {
                 self.render(cfg);
             }
+        }
+    }
+
+    pub fn set_bg_tray_open(&mut self, open: bool, cfg: &AppConfig) {
+        if self.bg_tray_open != open {
+            self.bg_tray_open = open;
+            if self.visible && cfg.style.is_custom_dock() {
+                self.render(cfg);
+            }
+        }
+    }
+
+    pub fn tray_btn_center_x(&self) -> i32 {
+        if self.tray_btn_rect.Width > 2.0 {
+            self.win_x + (self.tray_btn_rect.X + self.tray_btn_rect.Width * 0.5).round() as i32
+        } else {
+            self.status_pill_center_x()
         }
     }
 
@@ -727,10 +749,11 @@ impl DockController {
             } else {
                 76.0 * s
             };
-            (86.0 * s + extra_bat + clock_w).round()
+            (108.0 * s + extra_bat + clock_w).round()
         } else {
             0.0
         };
+        self.tray_btn_rect = RectF::default();
         self.bell_rect = RectF::default();
 
         match cfg.style {
@@ -814,6 +837,12 @@ impl DockController {
                 if cfg.show_status_pill {
                     let st_y = top_headroom + 9.0 * s;
                     let st_h = bar_h - 18.0 * s;
+                    self.tray_btn_rect = RectF {
+                        X: cx + 2.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 21.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     self.bell_rect = RectF {
                         X: cx + status_w - 26.0 * s,
                         Y: st_y + 2.0 * s,
@@ -982,6 +1011,12 @@ impl DockController {
 
                     let st_y = top_headroom + 9.0 * s;
                     let st_h = bar_h - 18.0 * s;
+                    self.tray_btn_rect = RectF {
+                        X: cx + 2.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 21.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     self.bell_rect = RectF {
                         X: cx + status_w - 26.0 * s,
                         Y: st_y + 2.0 * s,
@@ -1105,6 +1140,12 @@ impl DockController {
                     let st_x = side_pad + pill_w - status_w - 12.0 * s;
                     let st_y = top_headroom + 9.0 * s;
                     let st_h = bar_h - 18.0 * s;
+                    self.tray_btn_rect = RectF {
+                        X: st_x + 2.0 * s,
+                        Y: st_y + 2.0 * s,
+                        Width: 21.0 * s,
+                        Height: st_h - 4.0 * s,
+                    };
                     self.bell_rect = RectF {
                         X: st_x + status_w - 26.0 * s,
                         Y: st_y + 2.0 * s,
@@ -1210,8 +1251,10 @@ impl DockController {
         let spot_alpha = self.spot_alpha;
         let tip_alpha = self.tip_alpha;
         let bell_rect = self.bell_rect;
+        let tray_btn_rect = self.tray_btn_rect;
         let notif_unread = self.notif_unread;
         let notif_dnd = self.notif_dnd;
+        let bg_tray_open = self.bg_tray_open;
         let drag_anim = self.drag_anim;
         let drop_slot_x = self.drag_drop_x.unwrap_or(self.last_drag_drop_x);
         let drop_label = self.drag_drop_label.as_deref();
@@ -1395,9 +1438,59 @@ impl DockController {
                                 1.0 * s,
                             );
 
+                            let has_tray_btn = tray_btn_rect.Width > 2.0;
+                            let tray_reserve = if has_tray_btn { 23.0 * s } else { 0.0 };
+                            if has_tray_btn {
+                                let t_cx = ix + 13.5 * s;
+                                let t_cy = item.y + item.h * 0.5;
+                                let tray_hov = mouse_inside
+                                    && mouse_x >= tray_btn_rect.X - 2.0 * s
+                                    && mouse_x <= tray_btn_rect.X + tray_btn_rect.Width + 2.0 * s
+                                    && mouse_y >= item.y
+                                    && mouse_y <= item.y + item.h;
+                                if tray_hov || bg_tray_open {
+                                    fill_round_rect(
+                                        gfx,
+                                        t_cx - 9.5 * s,
+                                        t_cy - 10.0 * s,
+                                        19.0 * s,
+                                        20.0 * s,
+                                        9.5 * s,
+                                        if bg_tray_open {
+                                            palette.accent
+                                        } else {
+                                            argb(56, 255, 255, 255)
+                                        },
+                                    );
+                                }
+                                let chev_col = if bg_tray_open {
+                                    argb(255, 10, 16, 30)
+                                } else {
+                                    palette.text_primary
+                                };
+                                draw_glyph_chevron_up(
+                                    gfx,
+                                    t_cx,
+                                    t_cy,
+                                    s * 0.90,
+                                    chev_col,
+                                    bg_tray_open,
+                                );
+                                fill_round_rect(
+                                    gfx,
+                                    ix + tray_reserve + 1.0 * s,
+                                    item.y + 7.0 * s,
+                                    1.2 * s,
+                                    item.h - 14.0 * s,
+                                    0.6 * s,
+                                    argb(72, 255, 255, 255),
+                                );
+                            }
+
+                            let icons_start = ix + 11.0 * s + tray_reserve;
                             let icons_w = draw_status_cluster_icons(
                                 gfx,
-                                ix + 11.0 * s,
+                                icons_start,
                                 item.y,
                                 item.h,
                                 s,
@@ -1407,7 +1500,7 @@ impl DockController {
                                 status.battery_pct,
                                 status.battery_charging,
                             );
-                            let tx = ix + 11.0 * s + icons_w + 4.0 * s;
+                            let tx = icons_start + icons_w + 4.0 * s;
                             let has_bell = bell_rect.Width > 2.0;
                             let bell_reserve = if has_bell { 24.0 * s } else { 0.0 };
                             let tw = (ix + item.w - bell_reserve - 7.0 * s - tx).max(20.0 * s);
@@ -2369,7 +2462,19 @@ impl DockController {
             DockItemKind::AndroidOverview | DockItemKind::WinTaskView => send_win_combo(VK_TAB),
             DockItemKind::WinSearch => send_win_combo(VK_S),
             DockItemKind::StatusPill => {
-                if shift
+                if self.tray_btn_rect.Width > 2.0
+                    && (px as f32)
+                        <= self.tray_btn_rect.X + self.tray_btn_rect.Width + 3.0 * self.scale
+                {
+                    unsafe {
+                        PostMessageW(
+                            self.notify_hwnd,
+                            WM_APP_TOGGLE_BG_TRAY,
+                            if shift { 1 } else { 0 },
+                            0,
+                        );
+                    }
+                } else if shift
                     || (self.bell_rect.Width > 2.0
                         && (px as f32) >= self.bell_rect.X - 3.0 * self.scale)
                 {
@@ -2480,8 +2585,10 @@ impl DockController {
             );
             let lg_lbl = to_wide("Liquid Glass Controller...");
             let nc_lbl = to_wide("Notification Center...");
+            let tr_lbl = to_wide("Hidden Background Apps (^)");
             AppendMenuW(hmenu, MF_STRING, 303, lg_lbl.as_ptr());
             AppendMenuW(hmenu, MF_STRING, 304, nc_lbl.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, 305, tr_lbl.as_ptr());
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
             let undo_lbl = to_wide("Undo Last Change");
             let rb_lbl = to_wide("Rollback to Original Windows");
@@ -2574,6 +2681,9 @@ impl DockController {
                 }
                 304 => {
                     PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_NOTIFICATIONS, 0, 0);
+                }
+                305 => {
+                    PostMessageW(self.notify_hwnd, WM_APP_TOGGLE_BG_TRAY, 0, 0);
                 }
                 _ => {}
             }

@@ -314,6 +314,18 @@ pub struct DockAppEntry {
     pub icon: Option<Arc<IconBitmap>>,
 }
 
+#[derive(Clone)]
+pub struct BackgroundTrayApp {
+    #[allow(dead_code)]
+    pub id: String,
+    pub name: String,
+    pub tooltip: String,
+    pub exe_path: String,
+    pub pids: Vec<u32>,
+    pub has_visible_window: bool,
+    pub icon: Option<Arc<IconBitmap>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemStatus {
     pub time_str: String,
@@ -520,7 +532,7 @@ fn is_generic_blank_icon_pixels(pixels: &[u8]) -> bool {
     opaque > 64 && offwhite * 100 / opaque > 68 && colorful * 100 / opaque < 3
 }
 
-fn fallback_system_exe_for_aumid(target: &str) -> Option<String> {
+pub fn resolve_known_folder_prefix(target: &str) -> String {
     let l = target.to_lowercase();
     let known_prefixes = [
         ("{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\\", "C:\\Windows\\System32\\"),
@@ -532,8 +544,17 @@ fn fallback_system_exe_for_aumid(target: &str) -> Option<String> {
     for (guid_pfx, real_pfx) in known_prefixes {
         if l.starts_with(guid_pfx) {
             let rest = &target[guid_pfx.len()..];
-            return Some(format!("{}{}", real_pfx, rest));
+            return format!("{}{}", real_pfx, rest);
         }
+    }
+    target.to_string()
+}
+
+fn fallback_system_exe_for_aumid(target: &str) -> Option<String> {
+    let l = target.to_lowercase();
+    let resolved = resolve_known_folder_prefix(target);
+    if resolved != target {
+        return Some(resolved);
     }
     if l == "microsoft.windows.explorer" {
         Some("C:\\Windows\\explorer.exe".to_string())
@@ -1462,5 +1483,327 @@ pub fn primary_monitor_rects() -> (RECT, RECT) {
             bottom: h,
         };
         (r, r)
+    }
+}
+
+fn reg_read_subkey_string(hkey: usize, val_name: &str) -> Option<String> {
+    unsafe {
+        let wname = to_wide(val_name);
+        let mut buf = [0u16; 1024];
+        let mut cb = (buf.len() * 2) as u32;
+        let mut rtype = 0u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb,
+        );
+        if ok == 0 && (rtype == REG_SZ || rtype == 2) {
+            let s = from_wide_slice(&buf);
+            if !s.trim().is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+fn enumerate_running_exe_pids() -> HashMap<String, Vec<u32>> {
+    let mut map: HashMap<String, Vec<u32>> = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return map;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                if pe.th32ProcessID != 0 {
+                    let exe = process_exe_path(pe.th32ProcessID);
+                    if !exe.is_empty() {
+                        map.entry(exe.to_lowercase())
+                            .or_default()
+                            .push(pe.th32ProcessID);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+pub fn discover_background_tray_apps(
+    icons: &mut IconCache,
+    live_windows: &[LiveWindow],
+) -> Vec<BackgroundTrayApp> {
+    let running_map = enumerate_running_exe_pids();
+    let visible_exes: std::collections::HashSet<String> = live_windows
+        .iter()
+        .filter(|w| !w.exe_path.is_empty())
+        .map(|w| w.exe_path.to_lowercase())
+        .collect();
+
+    let mut found: HashMap<String, (String, String, Vec<u32>)> = HashMap::new();
+    unsafe {
+        let root_key = to_wide("Control Panel\\NotifyIconSettings");
+        let mut hroot: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, root_key.as_ptr(), 0, KEY_READ, &mut hroot) == 0 {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hroot,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if res != 0 {
+                    break;
+                }
+                idx += 1;
+
+                let mut hsub: usize = 0;
+                if RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut hsub) == 0 {
+                    if let Some(raw_exe) = reg_read_subkey_string(hsub, "ExecutablePath") {
+                        let resolved = resolve_known_folder_prefix(&raw_exe);
+                        let lower = resolved.to_lowercase();
+                        let skip = lower.ends_with("explorer.exe")
+                            || lower.ends_with("monotificationux.exe")
+                            || lower.ends_with("startmenuexperiencehost.exe")
+                            || lower.ends_with("shellexperiencehost.exe")
+                            || lower.ends_with("searchhost.exe")
+                            || lower.ends_with("textinputhost.exe");
+                        if !skip {
+                            if let Some(pids) = running_map.get(&lower) {
+                                let tip = reg_read_subkey_string(hsub, "InitialTooltip")
+                                    .unwrap_or_default();
+                                let entry = found.entry(lower.clone()).or_insert_with(|| {
+                                    (resolved.clone(), tip.clone(), pids.clone())
+                                });
+                                if entry.1.is_empty() && !tip.is_empty() {
+                                    entry.1 = tip;
+                                }
+                            }
+                        }
+                    }
+                    RegCloseKey(hsub);
+                }
+            }
+            RegCloseKey(hroot);
+        }
+    }
+
+    // Ensure self (Liquid Glass Taskbar Studio) is always accessible cleanly in background tray
+    if let Ok(self_exe) = std::env::current_exe() {
+        let s_str = self_exe.to_string_lossy().to_string();
+        let lower = s_str.to_lowercase();
+        found.entry(lower).or_insert_with(|| {
+            (
+                s_str,
+                "Liquid Glass Taskbar Studio".to_string(),
+                vec![std::process::id()],
+            )
+        });
+    }
+
+    let mut out: Vec<BackgroundTrayApp> = Vec::with_capacity(found.len());
+    for (lower, (exe_path, tooltip, pids)) in found {
+        let stem = Path::new(&exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App");
+        let name = if tooltip.trim().is_empty() {
+            tray_pretty_name(stem)
+        } else {
+            let short = tooltip.split('\n').next().unwrap_or(&tooltip).trim();
+            if short.len() > 32 {
+                tray_pretty_name(stem)
+            } else {
+                short.to_string()
+            }
+        };
+        let tip_display = if tooltip.trim().is_empty() {
+            name.clone()
+        } else {
+            tooltip.replace('\r', " ").replace('\n', " • ")
+        };
+        let has_vis = visible_exes.contains(&lower);
+        let id = format!("tray_{}", lower);
+        let icon = icons.get_or_load(&id, &exe_path, false, None);
+        out.push(BackgroundTrayApp {
+            id,
+            name,
+            tooltip: tip_display,
+            exe_path,
+            pids,
+            has_visible_window: has_vis,
+            icon,
+        });
+    }
+
+    // Background-only apps first, then apps also open on taskbar, sorted alphabetically
+    out.sort_by(|a, b| {
+        a.has_visible_window
+            .cmp(&b.has_visible_window)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+fn tray_pretty_name(stem: &str) -> String {
+    match stem.to_lowercase().as_str() {
+        "securityhealthsystray" => "Windows Security".to_string(),
+        "nvcontainer" => "NVIDIA Settings".to_string(),
+        "vgtray" => "Riot Vanguard".to_string(),
+        "liquid-glass-taskbar" => "Liquid Glass Studio".to_string(),
+        "phoneexperiencehost" => "Phone Link".to_string(),
+        "whatsapp.root" => "WhatsApp".to_string(),
+        "riotclientservices" => "Riot Client".to_string(),
+        "rvrvpngui" => "Radmin VPN".to_string(),
+        _ => prettify_exe_name(stem),
+    }
+}
+
+struct PidWindowScan {
+    pids: Vec<u32>,
+    own_pid: u32,
+    best_hwnd: HWND,
+    all_titled: Vec<HWND>,
+}
+
+unsafe extern "system" fn find_tray_pid_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut PidWindowScan);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 || pid == ctx.own_pid || !ctx.pids.contains(&pid) {
+        return TRUE;
+    }
+    let mut tbuf = [0u16; 128];
+    let tlen = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+    if tlen <= 0 {
+        return TRUE;
+    }
+    let title = from_wide_slice(&tbuf[..tlen as usize]);
+    if title.is_empty() || title == "Default IME" || title == "MSCTFIME UI" {
+        return TRUE;
+    }
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let vis = IsWindowVisible(hwnd) != 0;
+    let has_caption = (style & WS_CAPTION) == WS_CAPTION && (ex_style & WS_EX_TOOLWINDOW) == 0;
+    if vis || IsIconic(hwnd) != 0 || has_caption {
+        ctx.all_titled.push(hwnd);
+        if ctx.best_hwnd.is_null() && vis {
+            ctx.best_hwnd = hwnd;
+        }
+    }
+    TRUE
+}
+
+pub fn activate_background_tray_app(app: &BackgroundTrayApp) -> bool {
+    let own_pid = std::process::id();
+    if app.pids.contains(&own_pid) {
+        return false; // Caller opens Studio cleanly
+    }
+
+    let lower = app.exe_path.to_lowercase();
+    if lower.ends_with("securityhealthsystray.exe") {
+        launch_app("windowsdefender:", false);
+        return true;
+    }
+
+    let mut scan = PidWindowScan {
+        pids: app.pids.clone(),
+        own_pid,
+        best_hwnd: std::ptr::null_mut(),
+        all_titled: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(find_tray_pid_window, &mut scan as *mut PidWindowScan as LPARAM);
+        let target_hwnd = if !scan.best_hwnd.is_null() {
+            scan.best_hwnd
+        } else if let Some(&h) = scan.all_titled.first() {
+            h
+        } else {
+            std::ptr::null_mut()
+        };
+        if !target_hwnd.is_null() {
+            activate_hwnd(target_hwnd);
+            return true;
+        }
+    }
+
+    if lower.ends_with("nvcontainer.exe") {
+        let nvcpl = "C:\\Windows\\System32\\nvcplui.exe";
+        if Path::new(nvcpl).exists() {
+            launch_app(nvcpl, false);
+        } else {
+            launch_app("shell:AppsFolder\\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel", true);
+        }
+        return true;
+    }
+
+    if !app.exe_path.is_empty() && Path::new(&app.exe_path).exists() {
+        launch_app(&app.exe_path, false);
+    }
+    true
+}
+
+pub fn close_background_tray_app(app: &BackgroundTrayApp) {
+    let own_pid = std::process::id();
+    if app.pids.contains(&own_pid) {
+        return;
+    }
+    let mut scan = PidWindowScan {
+        pids: app.pids.clone(),
+        own_pid,
+        best_hwnd: std::ptr::null_mut(),
+        all_titled: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(find_tray_pid_window, &mut scan as *mut PidWindowScan as LPARAM);
+        for h in scan.all_titled {
+            close_window(h);
+        }
+    }
+}
+
+pub fn open_native_windows_tray_overflow() {
+    unsafe {
+        let tray = FindWindowW(to_wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if !tray.is_null() && IsWindowVisible(tray) == 0 {
+            ShowWindow(tray, SW_SHOWNA);
+        }
+        let ov = FindWindowW(
+            to_wide("TopLevelWindowForOverflowXamlIsland").as_ptr(),
+            std::ptr::null(),
+        );
+        if !ov.is_null() {
+            ShowWindow(ov, SW_SHOW);
+            SetForegroundWindow(ov);
+        } else {
+            let legacy = FindWindowW(
+                to_wide("NotifyIconOverflowWindow").as_ptr(),
+                std::ptr::null(),
+            );
+            if !legacy.is_null() {
+                ShowWindow(legacy, SW_SHOW);
+                SetForegroundWindow(legacy);
+            } else {
+                send_win_combo(VK_B);
+            }
+        }
     }
 }

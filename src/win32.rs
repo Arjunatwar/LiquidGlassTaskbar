@@ -507,6 +507,7 @@ pub const VK_BACK: u16 = 0x08;
 pub const VK_CONTROL: u16 = 0x11;
 pub const VK_SHIFT: u16 = 0x10;
 pub const VK_A: u16 = 0x41;
+pub const VK_B: u16 = 0x42;
 pub const VK_D: u16 = 0x44;
 pub const VK_N: u16 = 0x4E;
 pub const VK_S: u16 = 0x53;
@@ -567,6 +568,22 @@ pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32,
+    pub cntUsage: u32,
+    pub th32ProcessID: u32,
+    pub th32DefaultHeapID: usize,
+    pub th32ModuleID: u32,
+    pub cntThreads: u32,
+    pub th32ParentProcessID: u32,
+    pub pcPriClassBase: i32,
+    pub dwFlags: u32,
+    pub szExeFile: [u16; 260],
+}
 pub const SHGFI_ICON: u32 = 0x0000_0100;
 pub const SHGFI_LARGEICON: u32 = 0x0000_0000;
 
@@ -748,6 +765,9 @@ extern "system" {
     pub fn GetTickCount64() -> u64;
     pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> BOOL;
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> BOOL;
+    pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+    pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -1053,6 +1073,16 @@ extern "system" {
         cbData: u32,
     ) -> i32;
     pub fn RegDeleteValueW(hKey: usize, lpValueName: *const u16) -> i32;
+    pub fn RegEnumKeyExW(
+        hKey: usize,
+        dwIndex: u32,
+        lpName: *mut u16,
+        lpcchName: *mut u32,
+        lpReserved: *mut u32,
+        lpClass: *mut u16,
+        lpcchClass: *mut u32,
+        lpftLastWriteTime: *mut c_void,
+    ) -> i32;
     pub fn RegCloseKey(hKey: usize) -> i32;
 }
 

@@ -1813,3 +1813,26 @@ pub unsafe fn draw_glyph_battery_mini(gfx: *mut GpGraphics, cx: f32, cy: f32, s:
     fill_round_rect(gfx, cx + 4.6 * s, cy - 1.6 * s, 1.6 * s, 3.2 * s, 0.7 * s, col);
     fill_round_rect(gfx, cx - 4.4 * s, cy - 2.0 * s, 7.0 * s, 4.0 * s, 1.0 * s, col);
 }
+
+pub unsafe fn draw_glyph_chevron_up(
+    gfx: *mut GpGraphics,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    col: u32,
+    flip_down: bool,
+) {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if (gdip().create_pen1)(col, (1.6 * s).max(1.2), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        let _p = GpPenGuard(pen);
+        let dx = 3.8 * s;
+        let dy = 2.4 * s;
+        if flip_down {
+            (gdip().draw_line)(gfx, pen, cx - dx, cy - dy * 0.7, cx, cy + dy);
+            (gdip().draw_line)(gfx, pen, cx, cy + dy, cx + dx, cy - dy * 0.7);
+        } else {
+            (gdip().draw_line)(gfx, pen, cx - dx, cy + dy * 0.8, cx, cy - dy);
+            (gdip().draw_line)(gfx, pen, cx, cy - dy, cx + dx, cy + dy * 0.8);
+        }
+    }
+}
